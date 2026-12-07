@@ -1,0 +1,6 @@
+# Core app. Everything else (yt-dlp, Deno, PyTorch CUDA, Ultralytics, ONNX tools, model weights)
+# is downloaded on demand, only after the app asks you.
+PySide6>=6.7
+opencv-python>=4.9
+numpy>=1.26
+PyYAML>=6
