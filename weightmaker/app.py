@@ -61,6 +61,11 @@ class MainWindow(QMainWindow):
                 tab = klass(self)
                 self.tabs.addTab(tab, title)
                 self.extra_tabs.append(tab)
+        # Augment tab hands its augmented data.yaml straight to the Train tab.
+        aug = next((t for t in self.extra_tabs if type(t).__name__ == "AugmentTab"), None)
+        train = next((t for t in self.extra_tabs if type(t).__name__ == "TrainTab"), None)
+        if aug is not None and train is not None and hasattr(aug, "dataset_ready") and hasattr(train, "set_dataset"):
+            aug.dataset_ready.connect(lambda path: train.set_dataset(path))
         self.setCentralWidget(self.tabs)
         self.tabs.currentChanged.connect(self._tab_changed)
 
