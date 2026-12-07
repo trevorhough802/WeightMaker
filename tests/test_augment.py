@@ -60,21 +60,41 @@ def test_rotation_moves_keypoints_with_image():
 
 
 def test_pipeline_writes_and_removes(dataset_factory):
+    from weightmaker.augment.pipeline import aug_root, aug_yaml, base_dataset, stale_reason
     root = dataset_factory("pose")
     cfg = AugmentConfig(copies_per_image=3, seed=1)
-    n = augment_dataset(root, cfg)
-    assert n == 18
-    info = load_dataset(root)
-    aug = [p for p in info.train_images if p.name.startswith("aug_")]
-    assert len(aug) == 18 and all(label_path_for(p).exists() for p in aug)
-    assert not any(p.name.startswith("aug_") for p in info.val_images)
-    # labels are valid pose lines: 1 + 4 + 3*3 values
-    for p in aug:
+    assert augment_dataset(root, cfg) == 18
+    base = load_dataset(root)
+    assert len(base.train_images) == 6  # original dataset folder untouched
+    combined = load_dataset(aug_yaml(base))
+    aug = [p for p in combined.train_images if p.name.startswith("aug_")]
+    assert len(combined.train_images) == 24 and len(aug) == 18
+    assert all(label_path_for(p).exists() for p in aug)
+    assert combined.val_images == base.val_images
+    assert combined.task == "pose" and combined.kpt_shape == [3, 3]
+    assert base_dataset(aug_yaml(base)).yaml_path == base.yaml_path
+    assert stale_reason(base) == ""
+    for p in aug:  # valid pose lines: 1 + 4 + 3*3 values
         for line in label_path_for(p).read_text().splitlines():
             vals = [float(v) for v in line.split()]
             assert len(vals) == 14 and all(0 <= v <= 2 for v in vals[1:])
+    # re-split: move a train image into val -> copies become stale
+    src = base.train_images[0]
+    src.rename(root / "images" / "val" / src.name)
+    label_path_for(src).rename(root / "labels" / "val" / label_path_for(src).name)
+    assert "validation" in stale_reason(load_dataset(root))
     assert remove_augmented(root) == 18
-    assert len(load_dataset(root).train_images) == 6
+    assert not aug_root(base).exists()
+
+
+def test_ultralytics_reads_augmented_yaml(dataset_factory):
+    pytest.importorskip("ultralytics")
+    from ultralytics.data.utils import check_det_dataset
+    from weightmaker.augment.pipeline import aug_yaml
+    root = dataset_factory("detect")
+    augment_dataset(root, AugmentConfig(copies_per_image=1, seed=2))
+    d = check_det_dataset(str(aug_yaml(load_dataset(root))), autodownload=False)
+    assert len(d["train"]) == 2 and d["nc"] == 2
 
 
 def test_config_json_roundtrip():

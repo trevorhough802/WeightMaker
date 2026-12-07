@@ -232,3 +232,34 @@ def install(need_torch: bool, packages: list[str], log: Callable[[str], None] = 
     if packages:
         ok = pip_install(packages, log=log) and ok
     return ok
+
+
+def ensure_torch(parent=None, confirm: ConfirmFn | None = None,
+                 log: Callable[[str], None] = print) -> bool:
+    """Make sure PyTorch with working CUDA is installed, asking before any download.
+
+    Does nothing if CUDA torch already works. If there is no NVIDIA GPU, a
+    CPU build is acceptable: returns True when torch is importable at all.
+    Used by the annotation tab (SAM / YOLOE pre-labelling) and training.
+    Call this before installing ultralytics, so pip doesn't fetch CPU torch.
+    """
+    info = probe_environment()
+    if info["cuda_ok"]:
+        return True
+    has_gpu = bool(info.get("gpu"))
+    if not has_gpu and is_installed("torch"):
+        return True
+    confirm = confirm or _default_confirm(parent)
+    if has_gpu:
+        text = (f"{info['cuda_msg']}\n\nWeightMaker can download PyTorch built for your NVIDIA GPU "
+                f"({info['gpu']}), about 3 GB from download.pytorch.org.\n\nDownload it now?")
+        if not confirm("Download PyTorch with CUDA?", text):
+            return False
+        install(True, [], log=log)
+        return bool(probe_environment()["cuda_ok"])
+    text = ("No NVIDIA GPU was found. WeightMaker can download the CPU version of PyTorch "
+            "(about 200 MB from PyPI). It works, but much more slowly.\n\nDownload it now?")
+    if not confirm("Download PyTorch?", text):
+        return False
+    pip_install(TORCH_PACKAGES, log=log)
+    return is_installed("torch")

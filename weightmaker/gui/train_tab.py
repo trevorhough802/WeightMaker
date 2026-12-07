@@ -15,7 +15,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import deps
-from ..augment.labels import load_dataset
+from ..augment.pipeline import aug_yaml, base_dataset, stale_reason
 from ..train.config import ExportConfig, TrainConfig
 from ..train.models import FAMILIES, IMAGE_SIZES, SIZES, suggested_batch, weight_name
 from .common import DatasetPicker
@@ -72,7 +72,11 @@ class TrainTab(QWidget):
         self.picker.changed.connect(self._dataset_changed)
         root.addWidget(self.picker)
         self.ds_label = QLabel("")
+        self.ds_label.setWordWrap(True)
         root.addWidget(self.ds_label)
+        self.use_aug = QCheckBox("Include augmented copies from the Augment tab")
+        self.use_aug.setEnabled(False)
+        root.addWidget(self.use_aug)
 
         top = QHBoxLayout()
         root.addLayout(top)
@@ -196,7 +200,7 @@ class TrainTab(QWidget):
 
         out = QHBoxLayout()
         self.out_dir = QLineEdit()
-        self.out_dir.setPlaceholderText("Results folder (default: <dataset>/runs)")
+        self.out_dir.setPlaceholderText("Results folder (default: runs, next to the dataset folder)")
         ob = QPushButton("…")
         ob.clicked.connect(self._pick_out)
         self.run_name = QLineEdit()
@@ -244,14 +248,22 @@ class TrainTab(QWidget):
         if not path:
             return
         try:
-            info = load_dataset(path)
+            info = base_dataset(path)
         except Exception as exc:  # noqa: BLE001
             self.ds_label.setText(f"Could not read dataset: {exc}")
             return
         self._yaml = str(info.yaml_path)
+        self._aug_yaml = str(aug_yaml(info))
         self.task.setCurrentText(info.task)
-        self.ds_label.setText(f"{info.task}, {len(info.names)} classes, {len(info.train_images)} train / "
-                              f"{len(info.val_images)} val images")
+        text = (f"{info.task}, {len(info.names)} classes, {len(info.train_images)} train / "
+                f"{len(info.val_images)} val images")
+        has_aug = Path(self._aug_yaml).exists()
+        stale = stale_reason(info) if has_aug else ""
+        self.use_aug.setEnabled(has_aug and not stale)
+        self.use_aug.setChecked(has_aug and not stale)
+        if stale:
+            text += "\n⚠ Augmented copies not used: " + stale
+        self.ds_label.setText(text)
 
     def _pick_out(self):
         d = QFileDialog.getExistingDirectory(self, "Results folder")
@@ -278,7 +290,10 @@ class TrainTab(QWidget):
                            simplify=self.simplify.isChecked(), dynamic=self.dynamic.isChecked(),
                            half=self.half.isChecked(), output=self.layout_combo.currentData())
         ds = getattr(self, "_yaml", "")
-        project = self.out_dir.text().strip() or (str(Path(ds).parent / "runs") if ds else "")
+        if ds and self.use_aug.isChecked() and self.use_aug.isEnabled():
+            ds = self._aug_yaml
+        base_yaml = getattr(self, "_yaml", "")
+        project = self.out_dir.text().strip() or (str(Path(base_yaml).parent.parent / "runs") if base_yaml else "")
         cfg = TrainConfig(
             data=ds, task=self.task.currentText(), family=self.family.currentText(),
             size=self.size.currentData(), pretrained=self.pretrained.isChecked(),

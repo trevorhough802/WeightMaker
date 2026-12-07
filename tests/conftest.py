@@ -35,8 +35,8 @@ def make_dataset(root: Path, task: str = "detect", n_train: int = 6, n_val: int 
                         for kx, ky in ((x1 + 5, y1 + bh / 2), (x1 + bw / 2, y1 + bh / 2), (x1 + bw - 5, y1 + bh / 2)):
                             s += f" {kx / w:.6f} {ky / h:.6f} 2"
                     lines.append(s)
-            cv2.imwrite(str(root / "images" / split / f"f{i:03d}.jpg"), img)
-            (root / "labels" / split / f"f{i:03d}.txt").write_text("\n".join(lines) + "\n")
+            cv2.imwrite(str(root / "images" / split / f"{split}{i:03d}.jpg"), img)
+            (root / "labels" / split / f"{split}{i:03d}.txt").write_text("\n".join(lines) + "\n")
     cfg = {"path": str(root), "train": "images/train", "val": "images/val", "names": {0: "green", 1: "red"}}
     if task == "pose":
         cfg["kpt_shape"] = [3, 3]

@@ -1,19 +1,21 @@
 """Run augmentations over a dataset's train split.
 
-Augmented copies are written next to the originals with an ``aug_`` prefix,
-so Ultralytics picks them up with no change to data.yaml, and they can be
-removed again in one go. The validation split is never touched, so the
+Augmented copies are written to a sibling folder ``<dataset>_aug`` with its
+own data.yaml (original train + copies, original val), so rebuilding the
+dataset never mixes old copies in, and they can be removed in one go. The validation split is never touched, so the
 validation score still measures the model on real, unaltered frames.
 """
 from __future__ import annotations
 
 import json
+import shutil
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
 
 import cv2
 import numpy as np
+import yaml
 
 from .labels import DatasetInfo, Instance, label_path_for, load_dataset, read_labels, write_labels
 from .ops import OPS, ORDER, OpContext
@@ -87,53 +89,129 @@ def is_augmented(p: Path) -> bool:
     return p.name.startswith(AUG_PREFIX)
 
 
+def aug_root(info: DatasetInfo) -> Path:
+    """Sibling folder for augmented copies, e.g. <project>/dataset_aug.
+
+    Kept outside the dataset folder because the Dataset tab deletes and
+    rebuilds that folder on every split.
+    """
+    d = info.yaml_path.parent
+    return d.parent / f"{d.name}_aug"
+
+
+def aug_yaml(info: DatasetInfo) -> Path:
+    return aug_root(info) / "data.yaml"
+
+
+def base_dataset(path: str | Path) -> DatasetInfo:
+    """Load a dataset; if given an augmented data.yaml, return its source dataset."""
+    info = load_dataset(path)
+    src = info.yaml_path.parent / "source.json"
+    if src.exists():
+        return load_dataset(json.loads(src.read_text())["data_yaml"])
+    return info
+
+
+def stale_reason(info: DatasetInfo) -> str:
+    """Why the augmented copies no longer match the dataset, or '' if they do."""
+    man = aug_root(info) / "source.json"
+    if not man.exists():
+        return ""
+    m = json.loads(man.read_text())
+    train = {str(p.resolve()) for p in info.train_images}
+    val_names = {p.name for p in info.val_images}
+    used = set(m.get("sources", []))
+    if {Path(u).name for u in used} & val_names:
+        return ("The dataset was re-split after the augmented copies were made, and some of them "
+                "come from images that are now in validation. Create the copies again.")
+    if used - train:
+        return "The dataset was rebuilt after the augmented copies were made. Create the copies again."
+    return ""
+
+
+def _write_aug_yaml(info: DatasetInfo, root: Path) -> Path:
+    src = yaml.safe_load(info.yaml_path.read_text()) or {}
+    base = info.root
+
+    def absolute(entry):
+        items = entry if isinstance(entry, list) else [entry]
+        return [str(Path(e) if Path(e).is_absolute() else (base / e).resolve()) for e in items]
+
+    cfg = dict(src)
+    cfg["path"] = str(root.resolve())
+    cfg["train"] = absolute(src["train"]) + ["images/train"]
+    cfg["val"] = absolute(src["val"])
+    if src.get("test"):
+        cfg["test"] = absolute(src["test"])
+    cfg["task"] = info.task
+    out = root / "data.yaml"
+    out.write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True))
+    return out
+
+
 def augment_dataset(dataset: str | Path | DatasetInfo, cfg: AugmentConfig,
                     progress: Callable[[int, int, str], bool | None] | None = None) -> int:
-    """Write augmented copies for every original train image. Returns count written.
+    """Write augmented copies of every train image into <dataset>_aug/.
 
-    ``progress(done, total, message)`` may return False to cancel.
+    That folder gets its own data.yaml whose train list is the original train
+    images plus the copies, and whose val is the original val. Returns the
+    number of copies written. ``progress(done, total, msg)`` may return False
+    to cancel.
     """
-    info = dataset if isinstance(dataset, DatasetInfo) else load_dataset(dataset)
+    info = dataset if isinstance(dataset, DatasetInfo) else base_dataset(dataset)
     originals = [p for p in info.train_images if not is_augmented(p)]
     if not originals:
         raise ValueError("The train split has no images. Split the dataset first.")
+    remove_augmented(info)
+    root = aug_root(info)
+    img_dir, lbl_dir = root / "images" / "train", root / "labels" / "train"
+    img_dir.mkdir(parents=True, exist_ok=True)
+    lbl_dir.mkdir(parents=True, exist_ok=True)
     ctx = OpContext(flip_idx=info.flip_idx, task=info.task)
     rng = np.random.default_rng(cfg.seed or None)
-    written = 0
+    written, used = 0, []
     total = len(originals)
     for n, src in enumerate(originals):
         img = _imread(src)
-        if img is None:
-            continue
-        h, w = img.shape[:2]
-        inst = read_labels(label_path_for(src), w, h, info.task, info.kpt_shape)
-        for i in range(cfg.copies_per_image):
-            out_img, out_inst, _ = augment_one(img.copy(), inst, cfg, rng, ctx)
-            dst = src.with_name(f"{AUG_PREFIX}{src.stem}_{i}.jpg")
-            oh, ow = out_img.shape[:2]
-            _imwrite(dst, out_img)
-            write_labels(label_path_for(dst), out_inst, ow, oh, info.task, info.kpt_shape)
-            written += 1
+        if img is not None:
+            h, w = img.shape[:2]
+            inst = read_labels(label_path_for(src), w, h, info.task, info.kpt_shape)
+            for i in range(cfg.copies_per_image):
+                out_img, out_inst, _ = augment_one(img.copy(), inst, cfg, rng, ctx)
+                name = f"{AUG_PREFIX}{src.stem}_{i}"
+                oh, ow = out_img.shape[:2]
+                _imwrite(img_dir / f"{name}.jpg", out_img)
+                write_labels(lbl_dir / f"{name}.txt", out_inst, ow, oh, info.task, info.kpt_shape)
+                written += 1
+            used.append(str(src.resolve()))
         if progress and progress(n + 1, total, src.name) is False:
             break
-    # Ultralytics caches the label list; drop it so new files are picked up.
-    for cache in {label_path_for(p).parent for p in originals}:
-        for c in cache.parent.glob(cache.name + "*.cache"):
-            c.unlink(missing_ok=True)
-    (info.root / "augment_settings.json").write_text(cfg.to_json())
+    _write_aug_yaml(info, root)
+    (root / "source.json").write_text(json.dumps(
+        {"data_yaml": str(info.yaml_path.resolve()), "sources": used}, indent=2))
+    (root / "augment_settings.json").write_text(cfg.to_json())
     return written
 
 
 def remove_augmented(dataset: str | Path | DatasetInfo) -> int:
-    info = dataset if isinstance(dataset, DatasetInfo) else load_dataset(dataset)
-    dirs = {p.parent for p in info.train_images}
-    n = 0
-    for d in dirs:
-        for img in d.glob(AUG_PREFIX + "*"):
-            label_path_for(img).unlink(missing_ok=True)
-            img.unlink(missing_ok=True)
-            n += 1
+    """Delete the <dataset>_aug folder. Returns how many images it held."""
+    info = dataset if isinstance(dataset, DatasetInfo) else base_dataset(dataset)
+    root = aug_root(info)
+    if not (root / "source.json").exists():
+        return 0  # never delete a folder we didn't create
+    n = len(list((root / "images" / "train").glob(AUG_PREFIX + "*")))
+    shutil.rmtree(root)
     return n
+
+
+def load_settings(info: DatasetInfo) -> AugmentConfig | None:
+    for p in (aug_root(info) / "augment_settings.json", info.root / "augment_settings.json"):
+        if p.exists():
+            try:
+                return AugmentConfig.from_json(p.read_text())
+            except (ValueError, TypeError):
+                pass
+    return None
 
 
 def draw_instances(img, instances: list[Instance], names: list[str] | None = None):

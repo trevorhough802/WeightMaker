@@ -11,9 +11,12 @@ brightness and contrast, hue and saturation, shadows, fog and haze, rain, snow,
 night / low light, sun glare, blur, motion blur, sensor noise, JPEG compression.
 
 "Create augmented copies" writes `aug_<name>_<n>.jpg` files and their labels
-into the **train** split only. Validation stays real footage so the scores mean
-something. "Remove augmented copies" deletes them again. Settings are saved in
-`augment_settings.json` in the dataset folder.
+to a separate folder next to the dataset, `<project>/dataset_aug/`, with its own
+`data.yaml`: train = original train images + copies, val = original val images.
+Validation stays real footage so the scores mean something. The folder is kept
+apart because the Dataset tab rebuilds `dataset/` on every split. If the dataset
+is re-split later, the Train tab notices the copies are out of date and won't
+use them until they are made again. "Remove augmented copies" deletes the folder.
 
 Pose datasets need `flip_idx` in `data.yaml` for mirroring (so a left wrist
 becomes a right wrist); without it mirroring is skipped.
@@ -31,7 +34,7 @@ Defaults for an RTX 5070 (12 GB) with a 14900K and 64 GB RAM: auto batch size,
 8 data loader workers, images cached in RAM, mixed precision on.
 
 Training runs in a separate process. Stop kills it; "Resume a run…" with
-`weights/last.pt` carries on. Results go to `<dataset>/runs/<name>/`.
+`weights/last.pt` carries on. Results go to `<project>/runs/<name>/`. Tick "Include augmented copies" to train on them.
 
 ## ONNX export
 Runs when training finishes, or on any `.pt` with "Export an existing .pt…".

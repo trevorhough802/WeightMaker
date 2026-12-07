@@ -10,11 +10,11 @@ from PySide6.QtWidgets import (
     QProgressBar, QPushButton, QScrollArea, QSlider, QSpinBox, QVBoxLayout, QWidget,
 )
 
-from ..augment.labels import DatasetInfo, label_path_for, load_dataset, read_labels
+from ..augment.labels import DatasetInfo, label_path_for, read_labels
 from ..augment.ops import OPS, ORDER, OpContext
 from ..augment.pipeline import (
-    AugmentConfig, OpSetting, _imread, augment_dataset, augment_one, draw_instances,
-    is_augmented, remove_augmented,
+    AUG_PREFIX, AugmentConfig, OpSetting, _imread, aug_root, aug_yaml, augment_dataset, augment_one,
+    base_dataset, draw_instances, load_settings, remove_augmented, stale_reason,
 )
 from .common import DatasetPicker, ImageView, to_pixmap
 
@@ -40,6 +40,10 @@ class _Worker(QObject):
 
 
 class AugmentTab(QWidget):
+    #: emitted with the augmented data.yaml path after copies are created,
+    #: or the original data.yaml after they are removed
+    dataset_ready = Signal(str)
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.info: DatasetInfo | None = None
@@ -100,8 +104,9 @@ class AugmentTab(QWidget):
         og.addWidget(self.copies, 0, 1)
         og.addWidget(QLabel("Max effects per copy"), 1, 0)
         og.addWidget(self.max_ops, 1, 1)
-        note = QLabel("Copies go into the train split only. Validation images stay real, "
-                      "so the scores measure the model on unaltered frames.")
+        note = QLabel("Copies are saved in a separate folder next to the dataset (<name>_aug) and "
+                      "only added to training. Validation images stay real, so the scores measure "
+                      "the model on unaltered frames.")
         note.setWordWrap(True)
         og.addWidget(note, 2, 0, 1, 2)
         ev.addWidget(opts)
@@ -167,35 +172,39 @@ class AugmentTab(QWidget):
         if not path:
             return
         try:
-            self.info = load_dataset(path)
+            self.info = base_dataset(path)
         except Exception as exc:  # noqa: BLE001
             self.info = None
             self.summary.setText(f"Could not read dataset: {exc}")
             return
-        saved = self.info.root / "augment_settings.json"
-        if saved.exists():
-            try:
-                self.set_config(AugmentConfig.from_json(saved.read_text()))
-            except Exception:  # noqa: BLE001
-                pass
+        saved = load_settings(self.info)
+        if saved:
+            self.set_config(saved)
         self._refresh_summary()
         self.preview()
+
+    def _aug_count(self) -> int:
+        d = aug_root(self.info) / "images" / "train"
+        return len(list(d.glob(AUG_PREFIX + "*"))) if d.exists() else 0
 
     def _refresh_summary(self):
         i = self.info
         if not i:
             return
         try:
-            i.train_images = load_dataset(i.yaml_path).train_images
+            self.info = i = base_dataset(i.yaml_path)
         except Exception:  # noqa: BLE001
             pass
-        n_aug = sum(is_augmented(p) for p in i.train_images)
+        n_aug = self._aug_count()
         warn = ""
+        if n_aug:
+            stale = stale_reason(i)
+            warn = f"\nAugmented copies: {n_aug} in {aug_root(i)}" + (f"\n⚠ {stale}" if stale else "")
         if i.task == "pose" and not i.flip_idx:
-            warn = "  Mirroring is skipped: data.yaml has no flip_idx for the keypoints."
+            warn += "\nMirroring is skipped: data.yaml has no flip_idx for the keypoints."
         self.summary.setText(
-            f"Task: {i.task}   Classes: {len(i.names)}   Train images: {len(i.train_images) - n_aug} "
-            f"(+{n_aug} augmented)   Val images: {len(i.val_images)}{warn}")
+            f"Task: {i.task}   Classes: {len(i.names)}   Train images: {len(i.train_images)}   "
+            f"Val images: {len(i.val_images)}{warn}")
 
     # ----------------------------------------------------------- preview
 
@@ -206,7 +215,7 @@ class AugmentTab(QWidget):
     def preview(self):
         if not self.info:
             return
-        originals = [p for p in self.info.train_images if not is_augmented(p)]
+        originals = self.info.train_images
         if not originals:
             return
         src = originals[self._rng.integers(len(originals))]
@@ -238,12 +247,11 @@ class AugmentTab(QWidget):
         if not any(s.enabled for s in cfg.ops.values()):
             QMessageBox.warning(self, "No effects", "Tick at least one effect.")
             return
-        n_orig = sum(not is_augmented(p) for p in self.info.train_images)
-        if any(is_augmented(p) for p in self.info.train_images):
+        n_orig = len(self.info.train_images)
+        if self._aug_count():
             if QMessageBox.question(self, "Replace augmented copies?",
                                     "This dataset already has augmented copies. Replace them?") != QMessageBox.StandardButton.Yes:
                 return
-            remove_augmented(self.info)
         self.run_btn.setEnabled(False)
         self.remove_btn.setEnabled(False)
         self.cancel_btn.setEnabled(True)
@@ -271,11 +279,14 @@ class AugmentTab(QWidget):
         if err:
             QMessageBox.critical(self, "Augmentation failed", err)
         else:
-            QMessageBox.information(self, "Done", f"Wrote {n} augmented images into the train split.")
+            self.dataset_ready.emit(str(aug_yaml(self.info)))
+            QMessageBox.information(self, "Done", f"Wrote {n} augmented images to {aug_root(self.info)}.\n"
+                                    "The Train tab will include them.")
 
     def remove(self):
         if not self.info:
             return
         n = remove_augmented(self.info)
         self._refresh_summary()
+        self.dataset_ready.emit(str(self.info.yaml_path))
         QMessageBox.information(self, "Removed", f"Removed {n} augmented images.")
