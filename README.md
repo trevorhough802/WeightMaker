@@ -15,7 +15,7 @@ Built and tuned for an NVIDIA RTX 50-series GPU (CUDA 12.8+ PyTorch builds), but
 2. Download this repository and double-click `setup.bat`. It asks before downloading anything.
 3. Start the app with `run.bat` (or `python -m weightmaker`).
 
-The app asks in a pop-up before every further download: yt-dlp and Deno (needed for YouTube), PyTorch with CUDA, Ultralytics, the CLIP text encoder and model weights. Model weights are kept in `%LOCALAPPDATA%\WeightMaker\models`.
+The app asks in a pop-up before every further download: yt-dlp, Deno and imageio-ffmpeg (needed for YouTube), PyTorch with CUDA, Ultralytics, the CLIP text encoder and model weights. Model weights are kept in `%LOCALAPPDATA%\WeightMaker\models`.
 
 ## Project folder layout
 
@@ -71,5 +71,6 @@ python -m pytest tests
 ```
 
 Notes:
-* YouTube support in yt-dlp needs the `yt-dlp-ejs` package and a JavaScript runtime since late 2025. The app installs `yt-dlp[default]` and `deno` from pip after asking.
+* YouTube support in yt-dlp needs the `yt-dlp-ejs` package and a JavaScript runtime since late 2025. The app installs `yt-dlp[default]`, `deno` and `imageio-ffmpeg` from pip after asking.
+* YouTube only offers H.264 up to 1080p. 1440p, 4K and most 60 fps streams are VP9 or AV1, so the downloader picks the highest resolution and frame rate first (preferring SDR and VP9 when there is a choice). If OpenCV can't decode the file, frames are read through ffmpeg instead (using the NVIDIA decoder when available).
 * OpenCV on Windows can't open paths with non-English characters, so downloads are saved under the video id.

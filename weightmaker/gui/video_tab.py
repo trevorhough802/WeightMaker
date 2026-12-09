@@ -224,13 +224,22 @@ class VideoTab(QWidget):
 
             if not _consent.ensure_packages(REQUIRED_PACKAGES, self,
                                             "yt-dlp downloads the video; Deno is the JavaScript runtime "
-                                            "yt-dlp needs for YouTube."):
+                                            "yt-dlp needs for YouTube; imageio-ffmpeg decodes the VP9/AV1 "
+                                            "video YouTube uses for 1440p, 4K and 60 fps."):
                 self._log("Download tools were not installed, so nothing was downloaded.")
                 return
         else:
             if not Path(self.file.text()).is_file():
                 QMessageBox.warning(self, "Video", "Choose a video file first.")
                 return
+            from weightmaker.video.extract import FFMPEG_PACKAGE, needs_ffmpeg
+
+            if needs_ffmpeg(Path(self.file.text())):
+                if not _consent.ensure_packages([FFMPEG_PACKAGE], self,
+                                                "OpenCV cannot decode this video (it is probably VP9 or AV1). "
+                                                "imageio-ffmpeg provides an ffmpeg that can."):
+                    self._log("ffmpeg was not installed, so this video can't be read.")
+                    return
 
         classes = [c.strip() for c in self.classes.text().split(",") if c.strip()] or ["object"]
         project = Project.create(self.base_dir.text(), self.name.text(), task=TASKS[self.task.currentIndex()],
@@ -250,7 +259,8 @@ class VideoTab(QWidget):
                 from weightmaker.video.download import download_video
 
                 res = download_video(url, project.source_dir, max_h, progress, is_cancelled)
-                progress(0.0, f"Downloaded '{res.title}' ({res.width}x{res.height} @ {res.fps} fps)")
+                codec = f", {res.vcodec.split('.')[0]}" if res.vcodec else ""
+                progress(0.0, f"Downloaded '{res.title}' ({res.width}x{res.height} @ {res.fps} fps{codec})")
                 video = res.path
             else:
                 video = local

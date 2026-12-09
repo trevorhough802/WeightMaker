@@ -6,14 +6,22 @@ Besides sampling every N seconds, two filters keep the dataset useful:
   kept frame is dropped (static scenes otherwise flood the dataset);
 * blur skipping: frames whose Laplacian variance is below a threshold
   (motion blur, scene fades) are dropped.
+
+Frames are decoded with OpenCV when it can read the file. YouTube 4K/60 fps
+downloads are VP9 or AV1 (in .webm/.mp4); if this OpenCV build cannot decode
+the codec we stream frames from ffmpeg instead (system ffmpeg, or the one from
+the ``imageio-ffmpeg`` package), using NVDEC on NVIDIA GPUs when available.
 """
 
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 import cv2
 import numpy as np
@@ -67,7 +75,71 @@ def _prefix(video: Path) -> str:
     return re.sub(r"[^A-Za-z0-9_-]+", "_", video.stem)[:40].strip("_") or "frame"
 
 
+FFMPEG_PACKAGE = "imageio-ffmpeg"
+_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
+
+
+def find_ffmpeg() -> str | None:
+    """Path to an ffmpeg executable: imageio-ffmpeg's bundled build first
+    (known to include VP9 and AV1 decoders), then one on PATH."""
+    try:
+        import imageio_ffmpeg  # type: ignore
+
+        exe = imageio_ffmpeg.get_ffmpeg_exe()
+        if exe and Path(exe).is_file():
+            return exe
+    except Exception:  # noqa: BLE001
+        pass
+    return shutil.which("ffmpeg")
+
+
+def opencv_can_decode(video: Path) -> bool:
+    cap = cv2.VideoCapture(str(video))
+    try:
+        if not cap.isOpened():
+            return False
+        ok, frame = cap.read()
+        return bool(ok) and frame is not None and frame.size > 0
+    finally:
+        cap.release()
+
+
+def needs_ffmpeg(video: Path) -> bool:
+    """True when OpenCV can't decode ``video`` and no ffmpeg is available yet."""
+    return not opencv_can_decode(video) and find_ffmpeg() is None
+
+
+def _ffmpeg_probe(ffmpeg: str, video: Path) -> dict:
+    """fps/size/duration from ffmpeg's stderr banner (no ffprobe needed)."""
+    out = subprocess.run([ffmpeg, "-hide_banner", "-i", str(video)], capture_output=True, text=True,
+                         errors="replace", creationflags=_NO_WINDOW).stderr
+    info = {"fps": 30.0, "width": 0, "height": 0, "duration": 0.0, "codec": ""}
+    m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", out)
+    if m:
+        info["duration"] = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
+    for line in out.splitlines():
+        if "Video:" not in line:
+            continue
+        m = re.search(r"Video: (\w+)", line)
+        info["codec"] = m[1] if m else ""
+        m = re.search(r"\b(\d{2,5})x(\d{2,5})\b", line)
+        if m:
+            info["width"], info["height"] = int(m[1]), int(m[2])
+        m = re.search(r"([\d.]+) fps", line) or re.search(r"([\d.]+) tbr", line)
+        if m:
+            info["fps"] = float(m[1]) or 30.0
+        break
+    info["frames"] = int(round(info["duration"] * info["fps"]))
+    return info
+
+
 def video_info(video: Path) -> dict:
+    if not opencv_can_decode(video):
+        ffmpeg = find_ffmpeg()
+        if ffmpeg:
+            info = _ffmpeg_probe(ffmpeg, video)
+            info.pop("codec", None)
+            return info
     cap = cv2.VideoCapture(str(video))
     if not cap.isOpened():
         raise IOError(f"Cannot open video: {video}")
@@ -82,6 +154,67 @@ def video_info(video: Path) -> dict:
     return info
 
 
+def _opencv_frames(video: Path, start: int, end: int, step: int,
+                   is_cancelled: Callable[[], bool] | None) -> Iterator[tuple[int, np.ndarray]]:
+    cap = cv2.VideoCapture(str(video))
+    if not cap.isOpened():
+        raise IOError(f"Cannot open video: {video}. If the path has non-English characters, rename or move it.")
+    try:
+        if start:
+            cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+        idx = start
+        while idx < end:
+            if is_cancelled and is_cancelled():
+                return
+            if (idx - start) % step:
+                if not cap.grab():
+                    return
+                idx += 1
+                continue
+            ok, frame = cap.read()
+            if not ok:
+                return
+            yield idx, frame
+            idx += 1
+    finally:
+        cap.release()
+
+
+def _ffmpeg_frames(ffmpeg: str, video: Path, fps: float, width: int, height: int, start: int, end: int,
+                   step: int, is_cancelled: Callable[[], bool] | None) -> Iterator[tuple[int, np.ndarray]]:
+    """Decode with ffmpeg and pipe only every ``step``-th frame as raw BGR."""
+    if not (width and height):
+        raise IOError(f"ffmpeg could not read the video size of {video}")
+    vf = f"select=not(mod(n\\,{step}))"
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-hwaccel", "auto"]
+    if start:
+        cmd += ["-ss", f"{start / fps:.6f}"]
+    cmd += ["-i", str(video), "-map", "0:v:0", "-an", "-sn", "-vf", vf, "-fps_mode", "passthrough",
+            "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
+    size = width * height * 3
+    idx = start
+    try:
+        while idx < end:
+            if is_cancelled and is_cancelled():
+                return
+            buf = proc.stdout.read(size)
+            if len(buf) < size:
+                break
+            yield idx, np.frombuffer(buf, np.uint8).reshape(height, width, 3).copy()
+            idx += step
+    finally:
+        proc.stdout.close()
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        err = proc.stderr.read().decode(errors="replace").strip()
+        proc.wait()
+    if idx == start and err:
+        raise IOError(f"ffmpeg could not decode {video.name}: {err[-500:]}")
+
+
 def extract_frames(
     video: Path,
     out_dir: Path,
@@ -90,41 +223,41 @@ def extract_frames(
     is_cancelled: Callable[[], bool] | None = None,
 ) -> ExtractStats:
     out_dir.mkdir(parents=True, exist_ok=True)
-    cap = cv2.VideoCapture(str(video))
-    if not cap.isOpened():
-        raise IOError(f"Cannot open video: {video}. If the path has non-English characters, rename or move it.")
+    use_opencv = opencv_can_decode(video)
+    if use_opencv:
+        cap = cv2.VideoCapture(str(video))
+        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+        cap.release()
+    else:
+        ffmpeg = find_ffmpeg()
+        if not ffmpeg:
+            raise IOError(f"OpenCV cannot decode {video.name} (probably VP9/AV1, which YouTube uses for 1440p, "
+                          f"4K and 60 fps). Install ffmpeg ({FFMPEG_PACKAGE}) and try again. If the path has "
+                          "non-English characters, rename or move it.")
+        meta = _ffmpeg_probe(ffmpeg, video)
+        fps, total = meta["fps"], meta["frames"]
 
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
     start = max(0, int(settings.start_seconds * fps))
     end = int(settings.end_seconds * fps) if settings.end_seconds > 0 else (total or 10**12)
+    if not use_opencv and settings.end_seconds <= 0:
+        end = 10**12  # duration-based count is approximate; read until ffmpeg stops
     step = max(1, round(settings.every_seconds * fps))
-    if start:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, start)
+    if use_opencv:
+        frames = _opencv_frames(video, start, end, step, is_cancelled)
+    else:
+        frames = _ffmpeg_frames(ffmpeg, video, fps, meta["width"], meta["height"], start, end, step, is_cancelled)
 
     ext = ".png" if settings.image_format.lower() == "png" else ".jpg"
     params = [cv2.IMWRITE_JPEG_QUALITY, int(settings.jpeg_quality)] if ext == ".jpg" else [cv2.IMWRITE_PNG_COMPRESSION, 3]
     prefix = _prefix(video)
     stats = ExtractStats()
     last_thumb = None
-    idx = start
     span = max(1, min(end, total or end) - start)
 
     try:
-        while idx < end:
-            if is_cancelled and is_cancelled():
-                break
-            if (idx - start) % step:
-                if not cap.grab():
-                    break
-                idx += 1
-                continue
-            ok, frame = cap.read()
-            if not ok:
-                break
+        for cur, frame in frames:
             stats.frames_read += 1
-            cur = idx
-            idx += 1
 
             if settings.blur_threshold > 0 and sharpness(frame) < settings.blur_threshold:
                 stats.skipped_blurry += 1
@@ -149,7 +282,7 @@ def extract_frames(
             if settings.max_frames and stats.saved >= settings.max_frames:
                 break
     finally:
-        cap.release()
+        frames.close()
     if progress:
         progress(1.0, f"Done: {stats.saved} frames saved")
     return stats
