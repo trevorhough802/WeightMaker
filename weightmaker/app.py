@@ -10,10 +10,11 @@ from PySide6.QtCore import QSettings, Qt
 from PySide6.QtGui import QAction, QColor, QKeySequence, QPalette
 from PySide6.QtWidgets import QApplication, QFileDialog, QMainWindow, QMessageBox, QTabWidget
 
-__version__ = "0.1.0"
+from weightmaker.version import __version__
 from weightmaker.annotate.project import Project
 from weightmaker.gui.annotate_tab import AnnotateTab
 from weightmaker.gui.dataset_tab import DatasetTab, open_folder
+from weightmaker.gui.update import UpdateManager
 from weightmaker.gui.video_tab import VideoTab, default_base_dir
 
 SHORTCUTS = """<b>Annotate tab</b><br>
@@ -85,6 +86,21 @@ class MainWindow(QMainWindow):
         act = QAction("Keyboard shortcuts", self)
         act.setShortcut("F1")
         act.triggered.connect(lambda: QMessageBox.information(self, "Shortcuts", SHORTCUTS))
+        h.addAction(act)
+        self.updates = UpdateManager(self)
+        h.addSeparator()
+        act = QAction("Check for updates…", self)
+        act.triggered.connect(lambda: self.updates.check(manual=True))
+        h.addAction(act)
+        act = QAction("Check for updates automatically", self)
+        act.setCheckable(True)
+        act.setChecked(self.updates.auto_check)
+        act.toggled.connect(self.updates.set_auto_check)
+        h.addAction(act)
+        act = QAction(f"About WeightMaker {__version__}", self)
+        act.triggered.connect(lambda: QMessageBox.about(
+            self, "About WeightMaker", f"WeightMaker {__version__}<br>"
+            '<a href="https://github.com/trevorhough802/WeightMaker/releases">Releases on GitHub</a>'))
         h.addAction(act)
         self.statusBar().showMessage("Create a project in the Video tab, or File → Open project.")
 
@@ -171,4 +187,7 @@ def main() -> int:
     _dark_palette(app)
     win = MainWindow()
     win.show()
+    if "--updated" in sys.argv:
+        win.statusBar().showMessage(f"Updated to WeightMaker {__version__}.", 15000)
+    win.updates.start()
     return app.exec()
