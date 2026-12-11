@@ -17,6 +17,17 @@ Built and tuned for an NVIDIA RTX 50-series GPU (CUDA 12.8+ PyTorch builds), but
 
 The app asks in a pop-up before every further download: yt-dlp and Deno (needed for YouTube), PyTorch with CUDA, Ultralytics, the CLIP text encoder and model weights. Model weights are kept in `%LOCALAPPDATA%\WeightMaker\models`.
 
+## Updates
+
+WeightMaker checks GitHub for a newer release a few seconds after it starts and every 6 hours while it's open. When there is one it asks first; nothing is downloaded until you click **Download and install**. After the download you choose **Restart now** or **When I close WeightMaker**, and the app swaps its files, installs any new Python packages, and (if you chose restart) reopens.
+
+* Kept: `.venv`, your projects, settings and model weights. The previous app files are kept in `.update_backup\` until the next update, and any error rolls the update back.
+* **Help → Check for updates…** checks right away; **Help → Check for updates automatically** turns the background check off.
+* "Skip this version" stops the reminder for that release only.
+* A log of each update is written to `%LOCALAPPDATA%\WeightMaker\update.log`.
+
+Publishing an update: see [docs/releasing.md](docs/releasing.md).
+
 ## Project folder layout
 
 ```
