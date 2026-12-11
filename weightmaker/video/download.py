@@ -6,7 +6,14 @@ the user to confirm that before calling this.
 Since late 2025 yt-dlp needs the ``yt-dlp-ejs`` package plus a JavaScript
 runtime (Deno) to fully support YouTube. Both come from pip
 (``yt-dlp[default]`` and ``deno``), so the app can install them after asking.
-We download a single video-only stream so ffmpeg is not needed for merging.
+We download a single video-only stream (frames need no audio), so nothing has
+to be merged.
+
+YouTube only serves H.264 (avc1) up to 1080p; 1440p, 4K and most 60 fps
+streams are VP9 or AV1. So we must not filter by codec: we sort by resolution
+and frame rate first and only use the codec as a tie-breaker (VP9 before AV1,
+since every decoder handles VP9). AV1 files still work: frame extraction
+falls back to ffmpeg when OpenCV cannot decode them.
 """
 
 from __future__ import annotations
@@ -17,7 +24,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-REQUIRED_PACKAGES = ["yt-dlp[default]", "deno"]
+# imageio-ffmpeg ships an ffmpeg build (with VP9/AV1 decoders) used when
+# OpenCV cannot decode a downloaded file.
+REQUIRED_PACKAGES = ["yt-dlp[default]", "deno", "imageio-ffmpeg"]
 
 
 class Cancelled(Exception):
@@ -32,6 +41,7 @@ class DownloadResult:
     height: int | None
     fps: float | None
     duration: float | None
+    vcodec: str | None = None
 
 
 def _deno_path() -> str | None:
@@ -43,11 +53,25 @@ def _deno_path() -> str | None:
         return shutil.which("deno")
 
 
+def find_ffmpeg() -> str | None:
+    from weightmaker.video.extract import find_ffmpeg as _find
+
+    return _find()
+
+
 def format_selector(max_height: int) -> str:
-    # Prefer mp4/h264 video-only (OpenCV decodes it everywhere), then any
-    # video-only stream, then a pre-merged file.
+    # Any codec/container: the height cap is the only filter. Which stream wins
+    # is decided by format_sort below.
     h = f"[height<={max_height}]" if max_height else ""
-    return f"bv*{h}[ext=mp4][vcodec^=avc1]/bv*{h}[ext=mp4]/bv*{h}/b{h}/b"
+    return f"bv*{h}/b{h}/bv*/b"
+
+
+def format_sort(max_height: int) -> list[str]:
+    """yt-dlp sort order: biggest resolution (up to the cap), then highest fps,
+    then SDR over HDR (HDR looks washed out once decoded to 8-bit frames), then
+    VP9 > H.264 > AV1 as a tie-breaker, then bitrate."""
+    res = f"res:{max_height}" if max_height else "res"
+    return [res, "fps", "hdr:SDR", "vcodec:vp9", "vbr", "size"]
 
 
 def download_video(
@@ -77,6 +101,7 @@ def download_video(
 
     opts: dict = {
         "format": format_selector(max_height),
+        "format_sort": format_sort(max_height),
         # ASCII-only name: OpenCV on Windows cannot open non-ASCII paths.
         "outtmpl": str(out_dir / "%(id)s.%(ext)s"),
         "windowsfilenames": True,
@@ -86,6 +111,9 @@ def download_video(
         "no_warnings": True,
         "noprogress": True,
     }
+    ffmpeg = find_ffmpeg()
+    if ffmpeg:
+        opts["ffmpeg_location"] = ffmpeg
     deno_bin = _deno_path()
     if deno_bin:
         opts["js_runtimes"] = {"deno": {"path": deno_bin}}
@@ -106,4 +134,5 @@ def download_video(
         height=info.get("height"),
         fps=info.get("fps"),
         duration=info.get("duration"),
+        vcodec=info.get("vcodec"),
     )
