@@ -25,6 +25,7 @@ from weightmaker.gui import theme
 from weightmaker.gui.annotate_tab import AnnotateTab
 from weightmaker.gui.dataset_tab import DatasetTab, open_folder
 from weightmaker.gui.icons import icon
+from weightmaker.gui.keystrip import KeyStrip
 from weightmaker.gui.update import UpdateManager
 from weightmaker.gui.video_tab import VideoTab, default_base_dir
 
@@ -166,7 +167,8 @@ class Segmented(QFrame):
 class Page(QWidget):
     """A workflow page: large title, one-line description and the tab's own content."""
 
-    def __init__(self, title: str, subtitle: str, content: QWidget, compact: bool = False, parent=None) -> None:
+    def __init__(self, title: str, subtitle: str, content: QWidget, compact: bool = False,
+                 keys: KeyStrip | None = None, parent=None) -> None:
         super().__init__(parent)
         self.content = content
         header = QWidget()
@@ -198,6 +200,9 @@ class Page(QWidget):
             scroll.setFrameShape(QFrame.Shape.NoFrame)
             scroll.setWidget(body)
             lay.addWidget(scroll, 1)
+        self.keys = keys
+        if keys is not None:
+            lay.addWidget(keys)
 
 
 class Toast(QFrame):
@@ -331,7 +336,9 @@ class MainWindow(QMainWindow):
         for key, label, title, subtitle, icon_name in PAGES:
             if key not in tabs:
                 continue
-            page = Page(title, subtitle, tabs[key], compact=key == "annotate")
+            strip = KeyStrip(key, self.show_shortcuts)
+            strip.setVisible(self.settings.value("show_shortcut_key", True, type=bool))
+            page = Page(title, subtitle, tabs[key], compact=key == "annotate", keys=strip)
             self.stack.addWidget(page)
             i = len(self.pages)
             self.pages.append((key, tabs[key], page))
@@ -484,6 +491,12 @@ class MainWindow(QMainWindow):
             view.addAction(act)
             self.addAction(act)
         view.addSeparator()
+        act = QAction("Show shortcut key", self, checkable=True)
+        act.setChecked(self.settings.value("show_shortcut_key", True, type=bool))
+        act.setToolTip("The row of keyboard shortcuts at the bottom of each page")
+        act.toggled.connect(self.set_shortcut_key_visible)
+        view.addAction(act)
+        self.shortcut_key_action = act
         appearance = view.addMenu("Appearance")
         grp = QActionGroup(self)
         self.appearance_actions = {}
@@ -522,6 +535,12 @@ class MainWindow(QMainWindow):
         if mode in getattr(self, "appearance_actions", {}):
             self.appearance_actions[mode].setChecked(True)
         self.annotate_tab.canvas.update()
+
+    def set_shortcut_key_visible(self, on: bool) -> None:
+        self.settings.setValue("show_shortcut_key", on)
+        for _k, _t, page in self.pages:
+            if page.keys is not None:
+                page.keys.setVisible(on)
 
     def show_shortcuts(self) -> None:
         ShortcutsDialog(self).exec()
