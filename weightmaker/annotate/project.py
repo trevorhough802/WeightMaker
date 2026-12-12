@@ -13,6 +13,7 @@ Layout::
 from __future__ import annotations
 
 import json
+import os
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -112,6 +113,22 @@ class Project:
 
     def label_path(self, image: Path) -> Path:
         return self.labels_dir / (image.stem + ".txt")
+
+    def label_sizes(self) -> dict[str, int]:
+        """Size in bytes of every label file, keyed by image stem.
+
+        One directory scan; much faster than calling exists()/stat() per frame,
+        especially on Windows where each of those is a separate system call.
+        """
+        out: dict[str, int] = {}
+        try:
+            with os.scandir(self.labels_dir) as it:
+                for e in it:
+                    if e.name.endswith(".txt") and e.is_file():
+                        out[e.name[:-4]] = e.stat().st_size
+        except FileNotFoundError:
+            pass
+        return out
 
     def images(self) -> list[Path]:
         if not self.images_dir.exists():
