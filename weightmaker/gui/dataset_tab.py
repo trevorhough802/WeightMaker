@@ -8,12 +8,15 @@ import sys
 
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QDoubleSpinBox, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QMessageBox, QPlainTextEdit,
+    QCheckBox, QDoubleSpinBox, QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QMessageBox,
+    QPlainTextEdit,
     QPushButton, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from weightmaker.annotate.dataset import BuildSettings, build_dataset
 from weightmaker.annotate.project import Project
+from weightmaker.gui import theme
+from weightmaker.gui.icons import icon
 
 
 def open_folder(path) -> None:
@@ -33,10 +36,30 @@ class DatasetTab(QWidget):
         self.project: Project | None = None
         self.summary = QLabel("No project open.")
         self.summary.setWordWrap(True)
+        theme.set_role(self.summary, "hint")
+        self.stats: dict[str, QLabel] = {}
+        stats = QHBoxLayout()
+        stats.setSpacing(12)
+        for key, caption in (("frames", "Frames"), ("labeled", "Labeled"), ("empty", "Background"),
+                             ("classes", "Classes")):
+            tile = QFrame()
+            theme.set_role(tile, "card")
+            tl = QVBoxLayout(tile)
+            tl.setContentsMargins(16, 12, 16, 12)
+            tl.setSpacing(0)
+            num = QLabel("–")
+            num.setStyleSheet("font-size: 24px; font-weight: 600;")
+            cap = QLabel(caption)
+            theme.set_role(cap, "hint")
+            tl.addWidget(num)
+            tl.addWidget(cap)
+            stats.addWidget(tile, 1)
+            self.stats[key] = num
         self.val = QDoubleSpinBox()
         self.val.setRange(0.0, 0.5)
         self.val.setSingleStep(0.05)
         self.val.setValue(0.2)
+        self.val.setToolTip("Share of frames held back to measure the model (0.2 = 20%).")
         self.block = QSpinBox()
         self.block.setRange(1, 1000)
         self.block.setValue(10)
@@ -47,6 +70,8 @@ class DatasetTab(QWidget):
         self.background = QCheckBox("Include frames marked empty (background examples)")
         self.background.setChecked(True)
         form = QFormLayout()
+        form.setHorizontalSpacing(14)
+        form.setVerticalSpacing(10)
         form.addRow("Validation share", self.val)
         form.addRow("Keep runs of frames together", self.block)
         form.addRow("Random seed", self.seed)
@@ -54,19 +79,33 @@ class DatasetTab(QWidget):
         box = QGroupBox("Split settings")
         box.setLayout(form)
         self.build_btn = QPushButton("Build dataset")
-        self.build_btn.setMinimumHeight(36)
+        theme.set_role(self.build_btn, "primary")
+        self.build_btn.setIcon(icon("layers", "on_accent"))
         self.build_btn.clicked.connect(self.build)
         self.open_btn = QPushButton("Open dataset folder")
+        self.open_btn.setIcon(icon("folder"))
         self.open_btn.clicked.connect(lambda: self.project and open_folder(self.project.dataset_dir))
         self.report = QPlainTextEdit()
         self.report.setReadOnly(True)
+        self.report.setPlaceholderText("Build the dataset to see the train/val split and how many examples "
+                                       "each class has.")
+        theme.set_role(self.report, "console")
         row = QHBoxLayout()
-        row.addWidget(self.build_btn, 1)
+        row.addStretch(1)
         row.addWidget(self.open_btn)
+        row.addWidget(self.build_btn)
+        box.setMaximumWidth(760)
+        rep = QLabel("REPORT")
+        theme.set_role(rep, "section")
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
+        lay.addLayout(stats)
         lay.addWidget(self.summary)
         lay.addWidget(box)
         lay.addLayout(row)
+        lay.addSpacing(4)
+        lay.addWidget(rep)
         lay.addWidget(self.report, 1)
         self.setEnabled(False)
 
@@ -79,11 +118,17 @@ class DatasetTab(QWidget):
         if not self.project:
             return
         imgs = self.project.images()
-        labeled = sum(self.project.label_path(i).exists() for i in imgs)
+        sizes = [self.project.label_path(i).stat().st_size if self.project.label_path(i).exists() else -1
+                 for i in imgs]
+        labeled = sum(sz >= 0 for sz in sizes)
+        self.stats["frames"].setText(str(len(imgs)))
+        self.stats["labeled"].setText(str(labeled))
+        self.stats["empty"].setText(str(sum(sz == 0 for sz in sizes)))
+        self.stats["classes"].setText(str(len(self.project.classes)))
         self.summary.setText(
-            f"<b>{self.project.name}</b> ({self.project.task}) — {labeled} of {len(imgs)} frames labeled. "
+            f"{self.project.name} · {self.project.task} · {labeled} of {len(imgs)} frames labeled · "
             f"Classes: {', '.join(self.project.classes)}"
-            + (f". Keypoints: {len(self.project.keypoints.names)}" if self.project.task == "pose" else ""))
+            + (f" · Keypoints: {len(self.project.keypoints.names)}" if self.project.task == "pose" else ""))
 
     def showEvent(self, ev) -> None:
         super().showEvent(ev)

@@ -7,12 +7,14 @@ import sys
 
 from PySide6.QtWidgets import QApplication, QMainWindow, QTabWidget
 
+from . import theme
 from .augment_tab import AugmentTab
 from .train_tab import TrainTab
 
 
 def main() -> int:
     app = QApplication.instance() or QApplication(sys.argv)
+    theme.apply_theme(app)
     win = QMainWindow()
     win.setWindowTitle("WeightMaker: augment and train")
     tabs = QTabWidget()

@@ -113,3 +113,26 @@ def test_pose_keypoint_entry(app, tmp_path):
     parts = p.label_path(p.images()[0]).read_text().split()
     assert len(parts) == 5 + 9 and parts[-1] == "0" and parts[7] == "2"
     c.grab().save(str(tmp_path / "pose.png"))
+
+
+def test_theme_and_navigation(app, tmp_path):
+    from weightmaker.app import MainWindow
+    from weightmaker.gui import icons, theme
+
+    for mode in ("light", "dark"):
+        theme.apply_theme(app, mode)
+        assert theme.is_dark() == (mode == "dark")
+        assert app.styleSheet()
+    for name in icons.names():  # every icon renders without errors
+        assert not icons.icon(name).pixmap(20, 20).isNull()
+    win = MainWindow()
+    win.show()
+    p = _project(tmp_path, "detect")
+    win.set_project(p)
+    assert win.page_count() == len(win.nav) >= 3
+    win.set_page(2, animate=False)
+    assert win.current_tab() is win.dataset_tab and win.nav[2].isChecked()
+    assert win.nav[1].badge.text() == "0/3"
+    win.set_appearance("light")
+    assert not theme.is_dark()
+    win.close()
