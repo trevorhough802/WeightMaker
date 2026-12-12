@@ -136,3 +136,20 @@ def test_theme_and_navigation(app, tmp_path):
     win.set_appearance("light")
     assert not theme.is_dark()
     win.close()
+
+
+def test_shortcut_key_strip(app, tmp_path):
+    from weightmaker.app import MainWindow
+    from weightmaker.gui.keystrip import KeyStrip
+
+    win = MainWindow()
+    win.show()
+    strips = [page.keys for _k, _t, page in win.pages]
+    assert all(isinstance(s, KeyStrip) for s in strips)
+    annotate = next(page.keys for key, _t, page in win.pages if key == "annotate")
+    assert any(text == "Box" for _keys, text in annotate.entries)
+    win.set_shortcut_key_visible(False)
+    assert all(s.isHidden() for s in strips)
+    win.set_shortcut_key_visible(True)
+    assert not any(s.isHidden() for s in strips)
+    win.close()

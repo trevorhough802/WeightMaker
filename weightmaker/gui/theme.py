@@ -154,6 +154,15 @@ QPushButton#NavItem:checked {{ background: {t['accent_soft']}; color: {t['accent
 QPushButton#NavItem:disabled {{ color: {t['text_disabled']}; }}
 QLabel#NavBadge {{ color: {t['text_secondary']}; font-size: 11px; background: transparent; }}
 QLabel#NavBadge[state="done"] {{ color: {t['success']}; }}
+#KeyStrip {{ background: {t['sidebar']}; border-top: 1px solid {t['separator']}; }}
+#KeyStrip QWidget {{ background: transparent; }}
+QLabel#Keycap {{ background: {t['card']}; color: {t['text']}; border: 1px solid {t['border']};
+    border-bottom: 2px solid {t['border_strong']}; border-radius: 5px; padding: 0 5px; min-width: 12px;
+    font-family: "{mono}"; font-size: 11px; }}
+QLabel#KeyText {{ color: {t['text_secondary']}; font-size: 12px; }}
+QPushButton#KeyMore {{ background: transparent; border: none; color: {t['accent']}; font-size: 12px;
+    padding: 2px 4px; min-height: 16px; }}
+QPushButton#KeyMore:hover {{ text-decoration: underline; }}
 #PageHeader {{ background: {t['window']}; border-bottom: 1px solid {t['separator']}; }}
 QLabel[role="title"] {{ font-size: 21px; font-weight: 600; }}
 QLabel[role="subtitle"] {{ color: {t['text_secondary']}; font-size: 13px; }}
