@@ -7,6 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QImage, QKeySequence, QShortcut
+from PySide6.QtGui import QImageReader
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
     QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel, QListWidget, QListWidgetItem, QMessageBox,
@@ -141,6 +142,7 @@ class AnnotateTab(QWidget):
         self._sam_ready = False
         self._worker: Worker | None = None
         self._row_to_index: list[int] = []
+        self._label_sizes: dict[str, int] = {}  # label file sizes by image stem, from one folder scan
 
         self.canvas = Canvas(self)
         self.canvas.changed.connect(self._on_changed)
@@ -300,15 +302,16 @@ class AnnotateTab(QWidget):
 
     # ------------------------------------------------------------- frames
     def _status_mark(self, img: Path) -> str:
-        lbl = self.project.label_path(img)
-        if not lbl.exists():
+        size = self._label_sizes.get(img.stem)
+        if size is None:
             return TODO_MARK
-        return DONE_MARK if lbl.stat().st_size > 0 else EMPTY_MARK
+        return DONE_MARK if size > 0 else EMPTY_MARK
 
     def _refresh_list(self) -> None:
         if not self.project:
             return
         current = self.images[self.index] if 0 <= self.index < len(self.images) else None
+        self._label_sizes = self.project.label_sizes()
         self.frame_list.blockSignals(True)
         self.frame_list.clear()
         done = 0
@@ -330,10 +333,15 @@ class AnnotateTab(QWidget):
         if not (0 <= self.index < len(self.images)):
             return
         row = self._row_to_index.index(self.index) if self.index in self._row_to_index else -1
+        img = self.images[self.index]
+        lbl = self.project.label_path(img)
+        if lbl.exists():
+            self._label_sizes[img.stem] = lbl.stat().st_size
+        else:
+            self._label_sizes.pop(img.stem, None)
         if row >= 0:
-            img = self.images[self.index]
             self.frame_list.item(row).setText(f"{self._status_mark(img)}  {img.name}")
-        done = sum(self.project.label_path(i).exists() for i in self.images)
+        done = sum(1 for i in self.images if i.stem in self._label_sizes)
         self.progress_label.setText(f"{done} / {len(self.images)} frames labeled")
 
     def _on_row(self, row: int) -> None:
@@ -396,7 +404,7 @@ class AnnotateTab(QWidget):
         if not self.project or self.index <= 0:
             return
         prev = self.images[self.index - 1]
-        img = QImage(str(prev))
+        img = QImageReader(str(prev)).size()
         anns = load_labels(self.project.label_path(prev), self.project.task, img.width(), img.height(),
                            self._num_kpts())
         if not anns:
@@ -500,7 +508,7 @@ class AnnotateTab(QWidget):
             lbl = self.project.label_path(img)
             if not lbl.exists() or lbl.stat().st_size == 0:
                 continue
-            q = QImage(str(img))
+            q = QImageReader(str(img)).size()  # reads the header only, no full decode
             anns = load_labels(lbl, old, q.width(), q.height(), k_old)
             if new == "pose":
                 for a in anns:
@@ -526,7 +534,7 @@ class AnnotateTab(QWidget):
             for img in self.images:
                 lbl = self.project.label_path(img)
                 if lbl.exists() and lbl.stat().st_size:
-                    q = QImage(str(img))
+                    q = QImageReader(str(img)).size()
                     anns = load_labels(lbl, "pose", q.width(), q.height(), old_k)
                     save_labels(lbl, anns, "pose", q.width(), q.height(), len(schema.names))
         self.project.keypoints = schema
