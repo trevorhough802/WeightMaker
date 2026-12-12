@@ -5,13 +5,13 @@ from __future__ import annotations
 import copy
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QImage, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
     QFileDialog, QFormLayout, QHBoxLayout, QInputDialog, QLabel, QListWidget, QListWidgetItem, QMessageBox,
     QPlainTextEdit, QProgressDialog, QPushButton, QRadioButton, QSplitter, QToolBar, QVBoxLayout, QWidget,
-    QGroupBox, QSlider,
+    QFrame, QGroupBox, QProgressBar, QSlider,
 )
 
 from weightmaker import _consent
@@ -19,10 +19,18 @@ from weightmaker.annotate.labels import Annotation, load_labels, save_labels
 from weightmaker.annotate.project import (
     COCO_KEYPOINTS, TASKS, KeypointSchema, Project, guess_flip_idx, remove_class_from_labels,
 )
+from weightmaker.gui import theme
 from weightmaker.gui.canvas import Canvas, class_color
+from weightmaker.gui.icons import icon
 from weightmaker.gui.worker import Worker
 
 DONE_MARK, EMPTY_MARK, TODO_MARK = "✔", "∅", "·"
+
+
+def _section(text: str) -> QLabel:
+    lbl = QLabel(text)
+    theme.set_role(lbl, "section")
+    return lbl
 
 
 class KeypointDialog(QDialog):
@@ -150,12 +158,15 @@ class AnnotateTab(QWidget):
 
         # ---- toolbar
         tb = QToolBar()
-        tb.setToolButtonStyle(Qt.ToolButtonTextOnly)
+        tb.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
+        tb.setIconSize(QSize(17, 17))
         group = QActionGroup(self)
         self.tool_actions = {}
-        for tool, text, key in (("select", "Select (V)", "V"), ("box", "Box (B)", "B"), ("poly", "Polygon (P)", "P"),
-                                ("pose", "Pose (K)", "K"), ("sam", "Smart segment (S)", "S")):
-            act = QAction(text, self, checkable=True)
+        for tool, text, key, ico in (("select", "Select", "V", "cursor"), ("box", "Box", "B", "square"),
+                                     ("poly", "Polygon", "P", "polygon"), ("pose", "Pose", "K", "pose"),
+                                     ("sam", "Smart segment", "S", "wand")):
+            act = QAction(icon(ico), text, self, checkable=True)
+            act.setToolTip(f"{text}  ({key})")
             act.setShortcut(QKeySequence(key))
             act.setShortcutContext(Qt.WidgetWithChildrenShortcut)
             act.triggered.connect(lambda _=False, t=tool: self.set_tool(t))
@@ -164,18 +175,36 @@ class AnnotateTab(QWidget):
             self.addAction(act)
             self.tool_actions[tool] = act
         tb.addSeparator()
-        for text, key, slot in (("◀ Prev (A)", "A", self.prev_image), ("Next (D) ▶", "D", self.next_image),
-                                ("Copy previous frame (C)", "C", self.copy_previous),
-                                ("Mark empty (E)", "E", self.mark_empty),
-                                ("Undo", QKeySequence.Undo, self.canvas.undo),
-                                ("Redo", QKeySequence.Redo, self.canvas.redo),
-                                ("Auto-label…", "Ctrl+L", self.auto_label)):
-            act = QAction(text, self)
+        for text, tip, key, slot, ico, icon_only in (
+                ("Previous", "Previous frame  (A)", "A", self.prev_image, "chevron-left", True),
+                ("Next", "Next frame  (D)", "D", self.next_image, "chevron-right", True),
+                (None, None, None, None, None, None),
+                ("Copy previous", "Copy labels from the previous frame  (C)", "C", self.copy_previous, "copy", False),
+                ("Mark empty", "Mark this frame as having no objects  (E)", "E", self.mark_empty, "empty", False),
+                (None, None, None, None, None, None),
+                ("Undo", "Undo  (Ctrl+Z)", QKeySequence.Undo, self.canvas.undo, "undo", True),
+                ("Redo", "Redo  (Ctrl+Y)", QKeySequence.Redo, self.canvas.redo, "redo", True),
+                (None, None, None, None, None, None),
+                ("Auto-label…", "Label frames with a detection or segmentation model  (Ctrl+L)", "Ctrl+L",
+                 self.auto_label, "sparkles", False)):
+            if text is None:
+                tb.addSeparator()
+                continue
+            act = QAction(icon(ico), text, self)
+            act.setToolTip(tip)
             act.setShortcut(QKeySequence(key))
             act.setShortcutContext(Qt.WidgetWithChildrenShortcut)
             act.triggered.connect(slot)
             tb.addAction(act)
             self.addAction(act)
+            if icon_only:
+                tb.widgetForAction(act).setToolButtonStyle(Qt.ToolButtonIconOnly)
+        strip = QFrame()
+        strip.setObjectName("ToolStrip")
+        sl = QHBoxLayout(strip)
+        sl.setContentsMargins(6, 4, 6, 4)
+        sl.addWidget(tb)
+        sl.addStretch(1)
         for i in range(9):
             sc = QShortcut(QKeySequence(str(i + 1)), self)
             sc.setContext(Qt.WidgetWithChildrenShortcut)
@@ -187,13 +216,18 @@ class AnnotateTab(QWidget):
         self.only_todo = QCheckBox("Show only frames without labels")
         self.only_todo.toggled.connect(self._refresh_list)
         self.progress_label = QLabel()
+        theme.set_role(self.progress_label, "hint")
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setTextVisible(False)
         left = QWidget()
         lv = QVBoxLayout(left)
         lv.setContentsMargins(0, 0, 0, 0)
-        lv.addWidget(QLabel("<b>Frames</b>"))
-        lv.addWidget(self.only_todo)
-        lv.addWidget(self.frame_list)
+        lv.setSpacing(6)
+        lv.addWidget(_section("FRAMES"))
+        lv.addWidget(self.progress_bar)
         lv.addWidget(self.progress_label)
+        lv.addWidget(self.only_todo)
+        lv.addWidget(self.frame_list, 1)
 
         # ---- right: task, classes, instances
         self.task_combo = QComboBox()
@@ -204,13 +238,19 @@ class AnnotateTab(QWidget):
         self.class_list = QListWidget()
         self.class_list.currentRowChanged.connect(self._on_class_row)
         self.class_list.itemDoubleClicked.connect(lambda _: self.rename_class())
+        self.kpt_btn.setIcon(icon("pose"))
         add_cls = QPushButton("Add")
+        add_cls.setIcon(icon("plus"))
         add_cls.clicked.connect(self.add_class)
         ren_cls = QPushButton("Rename")
+        ren_cls.setIcon(icon("pencil"))
         ren_cls.clicked.connect(self.rename_class)
         del_cls = QPushButton("Delete")
+        del_cls.setIcon(icon("trash", "danger"))
+        theme.set_role(del_cls, "destructive")
         del_cls.clicked.connect(self.delete_class)
         set_cls = QPushButton("Apply class to selected shape")
+        set_cls.setIcon(icon("tag"))
         set_cls.clicked.connect(lambda: self.canvas.set_selected_class(max(0, self.class_list.currentRow())))
         self.ann_list = QListWidget()
         self.ann_list.setSelectionMode(QAbstractItemView.SingleSelection)
@@ -226,20 +266,26 @@ class AnnotateTab(QWidget):
         right = QWidget()
         rv = QVBoxLayout(right)
         rv.setContentsMargins(0, 0, 0, 0)
-        rv.addWidget(QLabel("<b>Task</b>"))
+        rv.setSpacing(6)
+        rv.addWidget(_section("TASK"))
         rv.addWidget(self.task_combo)
         rv.addWidget(self.kpt_btn)
-        rv.addWidget(QLabel("<b>Classes</b> (keys 1–9 pick)"))
+        rv.addSpacing(6)
+        rv.addWidget(_section("CLASSES  ·  KEYS 1–9"))
         rv.addWidget(self.class_list, 2)
         row = QHBoxLayout()
+        row.setSpacing(6)
         for b in (add_cls, ren_cls, del_cls):
             row.addWidget(b)
         rv.addLayout(row)
         rv.addWidget(set_cls)
-        rv.addWidget(QLabel("<b>Shapes on this frame</b>"))
+        rv.addSpacing(6)
+        rv.addWidget(_section("SHAPES ON THIS FRAME"))
         rv.addWidget(self.ann_list, 2)
         rv.addWidget(self.show_labels)
-        rv.addWidget(QLabel("Fill opacity"))
+        op = QLabel("Fill opacity")
+        theme.set_role(op, "hint")
+        rv.addWidget(op)
         rv.addWidget(self.opacity)
 
         split = QSplitter()
@@ -247,11 +293,15 @@ class AnnotateTab(QWidget):
         split.addWidget(self.canvas)
         split.addWidget(right)
         split.setStretchFactor(1, 1)
-        split.setSizes([220, 900, 260])
+        split.setSizes([230, 900, 270])
+        self.canvas.setMinimumWidth(400)
 
         self.status = QLabel("Open or create a project to start annotating.")
+        theme.set_role(self.status, "status")
         lay = QVBoxLayout(self)
-        lay.addWidget(tb)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
+        lay.addWidget(strip)
         lay.addWidget(split, 1)
         lay.addWidget(self.status)
 
@@ -279,7 +329,7 @@ class AnnotateTab(QWidget):
             self.load_index(self.index)
         else:
             self.canvas.set_image(None, [])
-            self.status.setText("This project has no frames yet. Use the Video tab to extract some.")
+            self.status.setText("This project has no frames yet. Use Import Video to extract some.")
 
     def reload_frames(self) -> None:
         if self.project:
@@ -324,7 +374,13 @@ class AnnotateTab(QWidget):
             if img == current:
                 self.frame_list.setCurrentItem(item)
         self.frame_list.blockSignals(False)
-        self.progress_label.setText(f"{done} / {len(self.images)} frames labeled")
+        self._set_progress(done)
+
+    def _set_progress(self, done: int) -> None:
+        total = len(self.images)
+        self.progress_label.setText(f"{done} of {total} frames labeled")
+        self.progress_bar.setRange(0, max(total, 1))
+        self.progress_bar.setValue(done)
 
     def _update_row_mark(self) -> None:
         if not (0 <= self.index < len(self.images)):
@@ -334,7 +390,7 @@ class AnnotateTab(QWidget):
             img = self.images[self.index]
             self.frame_list.item(row).setText(f"{self._status_mark(img)}  {img.name}")
         done = sum(self.project.label_path(i).exists() for i in self.images)
-        self.progress_label.setText(f"{done} / {len(self.images)} frames labeled")
+        self._set_progress(done)
 
     def _on_row(self, row: int) -> None:
         if row < 0 or row >= len(self._row_to_index):

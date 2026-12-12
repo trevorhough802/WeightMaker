@@ -16,7 +16,9 @@ from ..augment.pipeline import (
     AUG_PREFIX, AugmentConfig, OpSetting, _imread, aug_root, aug_yaml, augment_dataset, augment_one,
     base_dataset, draw_instances, load_settings, remove_augmented, stale_reason,
 )
+from . import theme
 from .common import DatasetPicker, ImageView, to_pixmap
+from .icons import icon
 
 
 class _Worker(QObject):
@@ -53,27 +55,38 @@ class AugmentTab(QWidget):
         self._preview_src = None
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(10)
         self.picker = DatasetPicker()
         self.picker.changed.connect(self.load)
         root.addWidget(self.picker)
-        self.summary = QLabel("Choose a dataset made in the Dataset tab.")
+        self.summary = QLabel("Choose a dataset made on the Dataset page.")
         self.summary.setWordWrap(True)
+        theme.set_role(self.summary, "hint")
         root.addWidget(self.summary)
 
         body = QHBoxLayout()
+        body.setSpacing(18)
         root.addLayout(body, 1)
 
         # --- effect list
         effects = QWidget()
         ev = QVBoxLayout(effects)
+        ev.setContentsMargins(0, 0, 10, 0)
         groups: dict[str, QGridLayout] = {}
         for key in ORDER:
             label, group, _fn, default_strength = OPS[key]
             if group not in groups:
                 box = QGroupBox(group)
                 g = QGridLayout(box)
-                g.addWidget(QLabel("Chance"), 0, 1)
-                g.addWidget(QLabel("Strength"), 0, 2)
+                g.setHorizontalSpacing(12)
+                g.setVerticalSpacing(6)
+                g.setColumnStretch(2, 1)
+                g.setColumnMinimumWidth(0, 200)
+                for col, text in ((1, "Chance"), (2, "Strength")):
+                    h = QLabel(text)
+                    theme.set_role(h, "hint")
+                    g.addWidget(h, 0, col)
                 groups[group] = g
                 ev.addWidget(box)
             g = groups[group]
@@ -83,6 +96,7 @@ class AugmentTab(QWidget):
             prob.setRange(0, 1)
             prob.setSingleStep(0.05)
             prob.setValue(0.5)
+            prob.setFixedWidth(92)
             sl = QSlider(Qt.Orientation.Horizontal)
             sl.setRange(0, 100)
             sl.setValue(int(default_strength * 100))
@@ -108,42 +122,60 @@ class AugmentTab(QWidget):
                       "only added to training. Validation images stay real, so the scores measure "
                       "the model on unaltered frames.")
         note.setWordWrap(True)
+        theme.set_role(note, "hint")
         og.addWidget(note, 2, 0, 1, 2)
         ev.addWidget(opts)
         ev.addStretch(1)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setWidget(effects)
-        scroll.setMinimumWidth(430)
+        scroll.setMinimumWidth(470)
         body.addWidget(scroll)
 
         # --- preview
         pv = QVBoxLayout()
+        pv.setSpacing(6)
         self.view_src = ImageView("Original")
         self.view_aug = ImageView("Augmented")
         self.applied = QLabel("")
-        pv.addWidget(self.view_src, 1)
-        pv.addWidget(self.view_aug, 1)
-        pv.addWidget(self.applied)
+        self.applied.setWordWrap(True)
+        theme.set_role(self.applied, "hint")
+        for cap, view in (("ORIGINAL", self.view_src), ("AUGMENTED PREVIEW", self.view_aug)):
+            h = QLabel(cap)
+            theme.set_role(h, "section")
+            pv.addWidget(h)
+            pv.addWidget(view, 1)
+        prow = QHBoxLayout()
+        prow.addWidget(self.applied, 1)
         b = QPushButton("New preview")
+        b.setIcon(icon("shuffle"))
+        b.setToolTip("Pick another training image and roll new random effects")
         b.clicked.connect(self.preview)
-        pv.addWidget(b)
+        prow.addWidget(b)
+        pv.addLayout(prow)
         body.addLayout(pv, 1)
 
         # --- actions
         act = QHBoxLayout()
+        act.setSpacing(10)
         self.progress = QProgressBar()
+        self.progress.setTextVisible(False)
         self.run_btn = QPushButton("Create augmented copies")
+        theme.set_role(self.run_btn, "primary")
+        self.run_btn.setIcon(icon("sparkles", "on_accent"))
         self.run_btn.clicked.connect(self.run)
         self.cancel_btn = QPushButton("Cancel")
         self.cancel_btn.setEnabled(False)
         self.cancel_btn.clicked.connect(self._cancel)
         self.remove_btn = QPushButton("Remove augmented copies")
+        self.remove_btn.setIcon(icon("trash", "danger"))
+        theme.set_role(self.remove_btn, "destructive")
         self.remove_btn.clicked.connect(self.remove)
         act.addWidget(self.progress, 1)
-        act.addWidget(self.run_btn)
-        act.addWidget(self.cancel_btn)
+        act.addSpacing(12)
         act.addWidget(self.remove_btn)
+        act.addWidget(self.cancel_btn)
+        act.addWidget(self.run_btn)
         root.addLayout(act)
         self.set_config(AugmentConfig())
 

@@ -10,6 +10,7 @@ from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QWidget
 
 from weightmaker.annotate.labels import Annotation
+from weightmaker.gui import theme
 
 TOOLS = ("select", "box", "poly", "pose", "sam")
 HANDLE_PX = 6
@@ -264,9 +265,9 @@ class Canvas(QWidget):
     # ------------------------------------------------------------- painting
     def paintEvent(self, _ev) -> None:
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor(30, 30, 34))
+        p.fillRect(self.rect(), theme.color("canvas"))
         if not self.pixmap:
-            p.setPen(QColor(170, 170, 170))
+            p.setPen(theme.color("canvas_text"))
             p.drawText(self.rect(), Qt.AlignCenter, "Open a project and pick a frame to annotate")
             return
         p.setRenderHint(QPainter.SmoothPixmapTransform, self.scale < 1)

@@ -22,11 +22,19 @@ class DatasetPicker(QWidget):
         self.edit = QLineEdit()
         self.edit.setPlaceholderText("Dataset folder (contains data.yaml) or the data.yaml file")
         self.edit.editingFinished.connect(lambda: self.changed.emit(self.path()))
+        from weightmaker.gui import theme
+        from weightmaker.gui.icons import icon
+
+        lay.setSpacing(8)
         b1 = QPushButton("Folder…")
+        b1.setIcon(icon("folder"))
         b1.clicked.connect(self._pick_dir)
         b2 = QPushButton("data.yaml…")
+        b2.setIcon(icon("file"))
         b2.clicked.connect(self._pick_yaml)
-        lay.addWidget(QLabel("Dataset:"))
+        cap = QLabel("Dataset")
+        theme.set_role(cap, "hint")
+        lay.addWidget(cap)
         lay.addWidget(self.edit, 1)
         lay.addWidget(b1)
         lay.addWidget(b2)
@@ -65,5 +73,5 @@ class ImageView(QLabel):
         super().__init__(parent)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setMinimumSize(320, 240)
-        self.setStyleSheet("background:#222;color:#aaa;")
+        self.setObjectName("ImageView")
         self.setText(caption)

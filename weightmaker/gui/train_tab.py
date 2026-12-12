@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, QThread, QUrl, Signal
+from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, Qt, QThread, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGridLayout, QGroupBox,
@@ -18,7 +18,9 @@ from .. import deps
 from ..augment.pipeline import aug_yaml, base_dataset, stale_reason
 from ..train.config import ExportConfig, TrainConfig
 from ..train.models import FAMILIES, IMAGE_SIZES, SIZES, suggested_batch, weight_name
+from . import theme
 from .common import DatasetPicker
+from .icons import icon
 
 PKG_PARENT = str(Path(__file__).resolve().parents[2])
 
@@ -68,17 +70,21 @@ class TrainTab(QWidget):
         self._pending: TrainConfig | None = None
 
         root = QVBoxLayout(self)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(8)
         self.picker = DatasetPicker()
         self.picker.changed.connect(self._dataset_changed)
         root.addWidget(self.picker)
         self.ds_label = QLabel("")
         self.ds_label.setWordWrap(True)
+        theme.set_role(self.ds_label, "hint")
         root.addWidget(self.ds_label)
         self.use_aug = QCheckBox("Include augmented copies from the Augment tab")
         self.use_aug.setEnabled(False)
         root.addWidget(self.use_aug)
 
         top = QHBoxLayout()
+        top.setSpacing(16)
         root.addLayout(top)
 
         # --- model
@@ -99,6 +105,8 @@ class TrainTab(QWidget):
         self.pretrained = QCheckBox("Start from pretrained COCO weights (recommended)")
         self.pretrained.setChecked(True)
         self.base_label = QLabel()
+        self.base_label.setWordWrap(True)
+        theme.set_role(self.base_label, "hint")
         mf.addRow("Task", self.task)
         mf.addRow("YOLO base", self.family)
         mf.addRow("Model size", self.size)
@@ -141,7 +149,8 @@ class TrainTab(QWidget):
         self.amp = QCheckBox("Mixed precision (AMP)")
         self.amp.setChecked(True)
         tf.addRow("Epochs", self.epochs)
-        tf.addRow("Stop early after (epochs w/o gain)", self.patience)
+        self.patience.setToolTip("Stop early when the validation score hasn't improved for this many epochs.")
+        tf.addRow("Early-stop patience", self.patience)
         tf.addRow("Batch size", bl)
         tf.addRow("Device", self.device)
         tf.addRow("Data loader workers", self.workers)
@@ -151,7 +160,11 @@ class TrainTab(QWidget):
 
         # --- on-the-fly augmentation
         abox = QGroupBox("On-the-fly augmentation (each epoch)")
-        af = QFormLayout(abox)
+        af = QGridLayout(abox)
+        af.setHorizontalSpacing(12)
+        af.setVerticalSpacing(10)
+        af.setColumnStretch(1, 1)
+        af.setColumnStretch(3, 1)
         self.hyp: dict[str, QDoubleSpinBox] = {}
         d = TrainConfig()
         for key, label, mx, step in [
@@ -161,14 +174,15 @@ class TrainTab(QWidget):
             ("fliplr", "Mirror chance", 1, 0.05), ("mosaic", "Mosaic chance", 1, 0.05),
             ("mixup", "Mixup chance", 1, 0.05),
         ]:
+            n = len(self.hyp)
             sp = QDoubleSpinBox()
             sp.setRange(0, mx)
             sp.setSingleStep(step)
             sp.setDecimals(3)
             sp.setValue(getattr(d, key))
-            af.addRow(label, sp)
+            af.addWidget(QLabel(label), n // 2, (n % 2) * 2)
+            af.addWidget(sp, n // 2, (n % 2) * 2 + 1)
             self.hyp[key] = sp
-        top.addWidget(abox)
 
         # --- export
         ebox = QGroupBox("ONNX export")
@@ -185,27 +199,44 @@ class TrainTab(QWidget):
         self.simplify.setChecked(True)
         self.half = QCheckBox("FP16 weights (smaller, needs GPU)")
         self.dynamic = QCheckBox("Dynamic input size")
-        eg.addWidget(self.export_on, 0, 0, 1, 4)
+        self.layout_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.layout_combo.setMinimumContentsLength(20)
+        self.layout_combo.setToolTip("\n".join(OUTPUT_LAYOUTS.values()))
+        eg.setHorizontalSpacing(12)
+        eg.setVerticalSpacing(10)
+        eg.setColumnStretch(1, 1)
+        eg.addWidget(self.export_on, 0, 0, 1, 2)
         eg.addWidget(QLabel("Output layout"), 1, 0)
-        eg.addWidget(self.layout_combo, 1, 1, 1, 3)
+        eg.addWidget(self.layout_combo, 1, 1)
         eg.addWidget(QLabel("Opset"), 2, 0)
         eg.addWidget(self.opset, 2, 1)
-        eg.addWidget(self.simplify, 2, 2)
-        eg.addWidget(self.half, 3, 1)
-        eg.addWidget(self.dynamic, 3, 2)
+        eg.addWidget(self.simplify, 3, 1)
+        eg.addWidget(self.half, 4, 1)
+        eg.addWidget(self.dynamic, 5, 1)
         exp_only = QPushButton("Export an existing .pt…")
+        exp_only.setIcon(icon("export"))
         exp_only.clicked.connect(self.export_existing)
-        eg.addWidget(exp_only, 2, 3)
-        root.addWidget(ebox)
+        eg.setRowStretch(6, 1)
+        eg.addWidget(exp_only, 7, 0, 1, 2, Qt.AlignmentFlag.AlignRight)
+        bottom = QHBoxLayout()
+        bottom.setSpacing(16)
+        bottom.addWidget(abox, 1)
+        bottom.addWidget(ebox, 1)
+        root.addLayout(bottom)
 
         out = QHBoxLayout()
         self.out_dir = QLineEdit()
         self.out_dir.setPlaceholderText("Results folder (default: runs, next to the dataset folder)")
-        ob = QPushButton("…")
+        ob = QPushButton()
+        ob.setIcon(icon("folder"))
+        ob.setToolTip("Choose the results folder")
         ob.clicked.connect(self._pick_out)
         self.run_name = QLineEdit()
         self.run_name.setPlaceholderText("Run name (optional)")
-        out.addWidget(QLabel("Save to:"))
+        out.setSpacing(8)
+        save_cap = QLabel("Save to")
+        theme.set_role(save_cap, "hint")
+        out.addWidget(save_cap)
         out.addWidget(self.out_dir, 1)
         out.addWidget(ob)
         out.addWidget(self.run_name)
@@ -213,29 +244,45 @@ class TrainTab(QWidget):
 
         # --- run controls
         ctl = QHBoxLayout()
+        ctl.setSpacing(8)
         self.gpu_btn = QPushButton("Check GPU")
+        self.gpu_btn.setIcon(icon("gauge"))
         self.gpu_btn.clicked.connect(self.check_gpu)
         self.start_btn = QPushButton("Start training")
+        theme.set_role(self.start_btn, "primary")
+        self.start_btn.setIcon(icon("play", "on_accent"))
         self.start_btn.clicked.connect(self.start)
         self.stop_btn = QPushButton("Stop")
+        self.stop_btn.setIcon(icon("stop", "danger"))
+        theme.set_role(self.stop_btn, "destructive")
         self.stop_btn.setEnabled(False)
         self.stop_btn.clicked.connect(self.stop)
         self.resume_btn = QPushButton("Resume a run…")
+        self.resume_btn.setIcon(icon("rotate-ccw"))
         self.resume_btn.clicked.connect(self.resume)
         self.open_btn = QPushButton("Open results folder")
+        self.open_btn.setIcon(icon("folder"))
         self.open_btn.setEnabled(False)
         self.open_btn.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(self.last_save_dir)))
-        for b in (self.gpu_btn, self.start_btn, self.stop_btn, self.resume_btn, self.open_btn):
+        for b in (self.gpu_btn, self.resume_btn, self.open_btn):
             ctl.addWidget(b)
+        ctl.addStretch(1)
+        ctl.addWidget(self.stop_btn)
+        ctl.addWidget(self.start_btn)
+        root.addSpacing(4)
         root.addLayout(ctl)
         self.progress = QProgressBar()
+        self.progress.setTextVisible(False)
         self.status = QLabel("")
         self.status.setWordWrap(True)
-        root.addWidget(self.progress)
+        theme.set_role(self.status, "status")
         root.addWidget(self.status)
+        root.addWidget(self.progress)
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(5000)
+        self.log.setPlaceholderText("Training output appears here.")
+        theme.set_role(self.log, "console")
         root.addWidget(self.log, 1)
         self._update_hints()
 

@@ -2,10 +2,14 @@
 
 A Windows 11 desktop app for building your own YOLO datasets from video:
 
-1. **Video → frames**: download a video you own or have permission to use (YouTube or any site yt-dlp supports), or pick a local file, and extract frames into a project folder with the name you choose.
+The five steps live in the sidebar (Ctrl+1 to Ctrl+5 jump between them):
+
+1. **Import Video**: download a video you own or have permission to use (YouTube or any site yt-dlp supports), or pick a local file, and extract frames into a project folder with the name you choose.
 2. **Annotate**: label frames for detection (boxes), segmentation (polygons) or pose (keypoints), with model-assisted pre-labeling.
 3. **Dataset**: split into train/val and write an Ultralytics `data.yaml`.
-4. **Augment** and **Train & export ONNX**: see [docs/augment-and-train.md](docs/augment-and-train.md) (these tabs appear once that part of the app is installed).
+4. **Augment** and **Train & export ONNX**: see [docs/augment-and-train.md](docs/augment-and-train.md) (these pages appear once that part of the app is installed).
+
+The app follows the Windows light/dark setting; pick Light or Dark yourself under **Appearance** at the bottom of the sidebar (or View → Appearance). Press F1 for every keyboard shortcut.
 
 Built and tuned for an NVIDIA RTX 50-series GPU (CUDA 12.8+ PyTorch builds), but it runs on any Windows 11 PC.
 
@@ -36,7 +40,7 @@ Publishing an update: see [docs/releasing.md](docs/releasing.md).
     source\             downloaded video
     images\all\         extracted frames
     labels\all\         YOLO labels (one .txt per frame; empty file = frame has no objects)
-    dataset\            built by the Dataset tab: images/{train,val}, labels/{train,val}, data.yaml
+    dataset\            built by the Dataset page: images/{train,val}, labels/{train,val}, data.yaml
 ```
 
 ## Frame extraction
@@ -72,7 +76,7 @@ Publishing an update: see [docs/releasing.md](docs/releasing.md).
 
 ## Dataset split
 
-Frames from one video are nearly identical neighbours, so a random split would leak them into validation and inflate scores. The Dataset tab keeps runs of consecutive frames (default 10) on the same side of the split. Frames you haven't reviewed are left out; frames marked empty are kept as background examples.
+Frames from one video are nearly identical neighbours, so a random split would leak them into validation and inflate scores. The Dataset page keeps runs of consecutive frames (default 10) on the same side of the split. Frames you haven't reviewed are left out; frames marked empty are kept as background examples.
 
 ## Development
 

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QSettings, QStandardPaths, Signal
+from PySide6.QtCore import QSettings, QStandardPaths, Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QRadioButton, QSpinBox, QVBoxLayout, QWidget,
@@ -12,6 +12,8 @@ from PySide6.QtWidgets import (
 
 from weightmaker import _consent
 from weightmaker.annotate.project import TASKS, Project, safe_folder_name
+from weightmaker.gui import theme
+from weightmaker.gui.icons import icon
 from weightmaker.gui.worker import Worker
 from weightmaker.video.extract import ExtractSettings, extract_frames
 
@@ -41,6 +43,8 @@ class VideoTab(QWidget):
         self.name.textChanged.connect(self._update_target)
         self.base_dir.textChanged.connect(self._update_target)
         self.target = QLabel()
+        theme.set_role(self.target, "hint")
+        self.target.setWordWrap(True)
         self.task = QComboBox()
         self.task.addItems(["detect (boxes)", "segment (polygons)", "pose (keypoints)"])
         self.classes = QLineEdit("object")
@@ -51,7 +55,7 @@ class VideoTab(QWidget):
         pf.addRow("", self.target)
         pf.addRow("Task", self.task)
         pf.addRow("Classes", self.classes)
-        proj_box = QGroupBox("1. Project folder")
+        proj_box = QGroupBox("Project")
         proj_box.setLayout(pf)
 
         # ---- source
@@ -77,7 +81,7 @@ class VideoTab(QWidget):
         sf.addRow(self.rights)
         sf.addRow(self.src_file)
         sf.addRow("File", file_row)
-        src_box = QGroupBox("2. Video source")
+        src_box = QGroupBox("Video source")
         src_box.setLayout(sf)
 
         # ---- extraction
@@ -125,27 +129,46 @@ class VideoTab(QWidget):
         ef.addRow("Resize longest side to", self.max_side)
         ef.addRow("Image format", self.fmt)
         ef.addRow("JPEG quality", self.quality)
-        ext_box = QGroupBox("3. Frame extraction")
+        ext_box = QGroupBox("Frame extraction")
         ext_box.setLayout(ef)
 
         # ---- run
         self.go = QPushButton("Download and extract frames")
-        self.go.setMinimumHeight(36)
+        theme.set_role(self.go, "primary")
+        self.go.setIcon(icon("download", "on_accent"))
         self.go.clicked.connect(self.start_job)
         self.cancel = QPushButton("Cancel")
         self.cancel.setEnabled(False)
         self.cancel.clicked.connect(lambda: self._worker and self._worker.cancel())
         self.bar = QProgressBar()
         self.bar.setRange(0, 1000)
+        self.bar.setTextVisible(False)
+        self.bar_status = QLabel("Ready when you are.")
+        theme.set_role(self.bar_status, "status")
         self.log = QPlainTextEdit()
         self.log.setReadOnly(True)
         self.log.setMaximumBlockCount(2000)
+        self.log.setPlaceholderText("Download and extraction progress appears here.")
+        theme.set_role(self.log, "console")
+        prog = QVBoxLayout()
+        prog.setSpacing(6)
+        prog.addWidget(self.bar_status)
+        prog.addWidget(self.bar)
         run_row = QHBoxLayout()
-        run_row.addWidget(self.go, 1)
+        run_row.setSpacing(10)
+        run_row.addLayout(prog, 1)
+        run_row.addSpacing(12)
         run_row.addWidget(self.cancel)
+        run_row.addWidget(self.go)
 
+        for f in (pf, sf, ef):
+            f.setHorizontalSpacing(14)
+            f.setVerticalSpacing(10)
+            f.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         cols = QHBoxLayout()
+        cols.setSpacing(18)
         left = QVBoxLayout()
+        left.setSpacing(4)
         left.addWidget(proj_box)
         left.addWidget(src_box)
         left.addStretch(1)
@@ -154,10 +177,16 @@ class VideoTab(QWidget):
         right.addStretch(1)
         cols.addLayout(left, 1)
         cols.addLayout(right, 1)
+        activity = QLabel("ACTIVITY")
+        theme.set_role(activity, "section")
         lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(10)
         lay.addLayout(cols)
+        lay.addSpacing(6)
         lay.addLayout(run_row)
-        lay.addWidget(self.bar)
+        lay.addSpacing(4)
+        lay.addWidget(activity)
         lay.addWidget(self.log, 1)
 
         self.src_url.toggled.connect(self._toggle_source)
@@ -171,12 +200,13 @@ class VideoTab(QWidget):
             w.setEnabled(url)
         self.file.setEnabled(not url)
         self.go.setText("Download and extract frames" if url else "Extract frames")
+        self.go.setIcon(icon("download" if url else "play", "on_accent"))
 
     def _update_target(self) -> None:
         try:
             folder = Path(self.base_dir.text()) / safe_folder_name(self.name.text())
             exists = (folder / "project.json").exists()
-            self.target.setText(f"→ {folder}" + ("  (existing project: new frames are added)" if exists else ""))
+            self.target.setText(f"Saves to {folder}" + ("  ·  existing project, new frames are added" if exists else ""))
         except ValueError:
             self.target.setText("Enter a project name")
 
@@ -274,6 +304,7 @@ class VideoTab(QWidget):
         self._worker.failed.connect(self._on_failed)
         self.go.setEnabled(False)
         self.cancel.setEnabled(True)
+        self.bar_status.setText("Starting…")
         self._worker.start()
 
     def _on_progress(self, frac: float, msg: str) -> None:
@@ -283,18 +314,22 @@ class VideoTab(QWidget):
         if key != self._last_msg or msg.startswith(("Downloaded", "Done", "Extracting")):
             self._log(msg)
             self._last_msg = key
-        self.bar.setFormat(msg[:120])
+        self.bar_status.setText(msg[:160])
 
     def _on_done(self, project: Project, stats) -> None:
         self.go.setEnabled(True)
         self.cancel.setEnabled(False)
         self._log(f"Saved {stats.saved} frames to {project.images_dir} "
                   f"(skipped {stats.skipped_duplicate} near-duplicates, {stats.skipped_blurry} blurry).")
+        self.bar.setValue(1000)
+        self.bar_status.setText(f"Done. Saved {stats.saved} frames.")
         self.project_ready.emit(project)
 
     def _on_failed(self, msg: str) -> None:
         self.go.setEnabled(True)
         self.cancel.setEnabled(False)
         self._log(f"Failed: {msg}")
+        self.bar.setValue(0)
+        self.bar_status.setText("Cancelled." if msg == "Cancelled" else "Stopped with an error. See the activity log.")
         if msg != "Cancelled":
             QMessageBox.warning(self, "Video", msg.split("\n\n")[0])
