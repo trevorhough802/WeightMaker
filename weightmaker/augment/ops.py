@@ -142,10 +142,41 @@ def motion_blur(img, instances, rng, strength, ctx):
     return cv2.filter2D(img, -1, kernel), instances
 
 
+def _lut(fn) -> np.ndarray:
+    """256-entry uint8 lookup table from a float function of 0..255."""
+    return np.clip(fn(np.arange(256, dtype=np.float32)), 0, 255).astype(np.uint8)
+
+
+def _lut3(fns) -> np.ndarray:
+    """Per-channel (B, G, R) lookup table for cv2.LUT."""
+    return np.stack([_lut(f) for f in fns], 1)[:, None, :]
+
+
+def _blend(img, weight, colour):
+    """img * (1 - weight) + colour * weight, in native code. ``weight`` is (h, w) float32 0..1."""
+    h, w = img.shape[:2]
+    weight = np.ascontiguousarray(weight, dtype=np.float32)
+    const = np.empty_like(img)
+    const[:] = colour
+    return cv2.blendLinear(img, const, 1.0 - weight, weight)
+
+
+def _add_noise(img, rng, sigma: float):
+    """Add Gaussian noise (std ``sigma`` in 0..255 units) without float copies of the image.
+
+    OpenCV's generator is about 3x faster than NumPy's here. It is per thread,
+    and we seed it from ``rng`` so a fixed seed still gives the same output.
+    """
+    cv2.setRNGSeed(int(rng.integers(2**31)))
+    n = np.empty(img.shape, np.int16)
+    cv2.randn(n, 0, sigma)
+    return cv2.add(img, n, dtype=cv2.CV_8U)
+
+
 def tint(img, instances, rng, strength, ctx):
     """Colour cast: random per-channel gain, up to +-25%."""
     gains = 1 + rng.uniform(-0.25, 0.25, 3) * strength
-    return np.clip(img.astype(np.float32) * gains, 0, 255).astype(np.uint8), instances
+    return cv2.LUT(img, _lut3([lambda v, g=g: v * g for g in gains])), instances
 
 
 def brightness_contrast(img, instances, rng, strength, ctx):
@@ -155,16 +186,17 @@ def brightness_contrast(img, instances, rng, strength, ctx):
 
 
 def hue_saturation(img, instances, rng, strength, ctx):
-    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV).astype(np.float32)
-    hsv[..., 0] = (hsv[..., 0] + rng.uniform(-12, 12) * strength) % 180
-    hsv[..., 1] = np.clip(hsv[..., 1] * (1 + rng.uniform(-0.5, 0.5) * strength), 0, 255)
-    return cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR), instances
+    h, s, v = cv2.split(cv2.cvtColor(img, cv2.COLOR_BGR2HSV))
+    shift = rng.uniform(-12, 12) * strength
+    gain = 1 + rng.uniform(-0.5, 0.5) * strength
+    h = cv2.LUT(h, _lut(lambda x: (x + shift) % 180))
+    s = cv2.LUT(s, _lut(lambda x: x * gain))
+    return cv2.cvtColor(cv2.merge((h, s, v)), cv2.COLOR_HSV2BGR), instances
 
 
 def noise(img, instances, rng, strength, ctx):
     sigma = rng.uniform(0.3, 1) * strength * 20
-    n = rng.normal(0, sigma, img.shape).astype(np.float32)
-    return np.clip(img.astype(np.float32) + n, 0, 255).astype(np.uint8), instances
+    return _add_noise(img, rng, sigma), instances
 
 
 def jpeg(img, instances, rng, strength, ctx):
@@ -181,64 +213,69 @@ def rain(img, instances, rng, strength, ctx):
     slant = rng.uniform(-0.4, 0.4)
     xs = rng.integers(0, w, n)
     ys = rng.integers(0, h, n)
-    for x, y in zip(xs, ys):
-        cv2.line(layer, (int(x), int(y)), (int(x + slant * length), int(y + length)), 200, 1)
-    layer = cv2.blur(layer, (3, 3)).astype(np.float32)[..., None] / 255
-    dim = img.astype(np.float32) * (1 - 0.25 * strength)   # rainy days are darker
-    out = dim * (1 - layer * 0.6) + 200 * layer * 0.6
-    return np.clip(out, 0, 255).astype(np.uint8), instances
+    if n:
+        p1 = np.stack([xs, ys], 1)
+        p2 = np.stack([(xs + slant * length).astype(np.int64), ys + length], 1)
+        cv2.polylines(layer, np.stack([p1, p2], 1).astype(np.int32), False, 200, 1)
+    layer = cv2.blur(layer, (3, 3)).astype(np.float32) * (0.6 / 255)
+    dim = cv2.convertScaleAbs(img, alpha=1 - 0.25 * strength)   # rainy days are darker
+    return _blend(dim, layer, 200), instances
 
 
 def snow(img, instances, rng, strength, ctx):
     h, w = img.shape[:2]
     layer = np.zeros((h, w), np.float32)
     n = int(w * h / 900 * strength)
-    for x, y, r in zip(rng.integers(0, w, n), rng.integers(0, h, n), rng.integers(1, 4, n)):
-        cv2.circle(layer, (int(x), int(y)), int(r), 1.0, -1)
-    layer = cv2.GaussianBlur(layer, (5, 5), 0)[..., None]
-    out = img.astype(np.float32) * (1 - 0.15 * strength) + 40 * strength   # washed-out
-    out = out * (1 - layer) + 245 * layer
-    return np.clip(out, 0, 255).astype(np.uint8), instances
+    for x, y, r in zip(rng.integers(0, w, n).tolist(), rng.integers(0, h, n).tolist(),
+                       rng.integers(1, 4, n).tolist()):
+        cv2.circle(layer, (x, y), r, 1.0, -1)
+    layer = np.clip(cv2.GaussianBlur(layer, (5, 5), 0), 0, 1)
+    washed = cv2.convertScaleAbs(img, alpha=1 - 0.15 * strength, beta=40 * strength)
+    return _blend(washed, layer, 245), instances
 
 
 def fog(img, instances, rng, strength, ctx):
     h, w = img.shape[:2]
     # low-frequency noise so fog is patchy, not a flat grey veil
     small = rng.uniform(0, 1, (max(2, h // 64), max(2, w // 64))).astype(np.float32)
-    patch = cv2.resize(small, (w, h), interpolation=cv2.INTER_CUBIC)
-    alpha = np.clip((0.25 + 0.5 * patch) * strength, 0, 0.85)[..., None]
-    out = img.astype(np.float32) * (1 - alpha) + 220 * alpha
-    return np.clip(out, 0, 255).astype(np.uint8), instances
+    small = np.clip((0.25 + 0.5 * small) * strength, 0, 0.85)
+    alpha = np.clip(cv2.resize(small, (w, h), interpolation=cv2.INTER_CUBIC), 0, 0.85)
+    return _blend(img, alpha, 220), instances
 
 
 def night(img, instances, rng, strength, ctx):
     """Low light: darker, gamma, bluish, sensor noise."""
-    f = img.astype(np.float32) / 255
-    f = f ** (1 + 1.2 * strength) * (1 - 0.5 * strength)
-    f *= np.array([1 + 0.25 * strength, 1.0, 1 - 0.15 * strength])  # BGR: more blue
-    f += rng.normal(0, 0.02 * strength, f.shape)
-    return np.clip(f * 255, 0, 255).astype(np.uint8), instances
+    g, k = 1 + 1.2 * strength, (1 - 0.5 * strength) * 255
+    gains = (1 + 0.25 * strength, 1.0, 1 - 0.15 * strength)  # BGR: more blue
+    out = cv2.LUT(img, _lut3([lambda v, c=c: (v / 255) ** g * k * c for c in gains]))
+    return _add_noise(out, rng, 0.02 * strength * 255), instances
 
 
 def sun_glare(img, instances, rng, strength, ctx):
     h, w = img.shape[:2]
     cx, cy = rng.uniform(0, w), rng.uniform(0, h * 0.6)
-    yy, xx = np.mgrid[0:h, 0:w]
+    # The glow is smooth, so compute it on a coarse grid and upscale.
+    f = max(1, max(h, w) // 256)
+    sh, sw = -(-h // f), -(-w // f)
+    yy, xx = np.mgrid[0:sh, 0:sw].astype(np.float32) * f
     d = np.sqrt((xx - cx) ** 2 + (yy - cy) ** 2) / max(h, w)
-    glow = np.exp(-(d / (0.25 + 0.2 * strength)) ** 2)[..., None] * strength * 0.8
-    out = img.astype(np.float32) * (1 - glow) + np.array([200, 235, 255]) * glow
-    return np.clip(out, 0, 255).astype(np.uint8), instances
+    glow = np.exp(-(d / (0.25 + 0.2 * strength)) ** 2) * (strength * 0.8)
+    glow = cv2.resize(glow.astype(np.float32), (sw * f, sh * f), interpolation=cv2.INTER_LINEAR)[:h, :w]
+    return _blend(img, glow, (200, 235, 255)), instances
 
 
 def shadow(img, instances, rng, strength, ctx):
     """Darken a random polygon, like a building or tree shadow."""
     h, w = img.shape[:2]
     pts = np.stack([rng.uniform(0, w, 5), rng.uniform(0, h, 5)], 1).astype(np.int32)
-    mask = np.zeros((h, w), np.float32)
-    cv2.fillPoly(mask, [cv2.convexHull(pts)], 1.0)
-    mask = cv2.GaussianBlur(mask, (0, 0), max(w, h) * 0.01 + 1)[..., None]
-    out = img.astype(np.float32) * (1 - mask * 0.55 * strength)
-    return np.clip(out, 0, 255).astype(np.uint8), instances
+    # The edge is soft, so draw and blur at quarter size, then upscale.
+    f = 4 if min(h, w) >= 64 else 1
+    sh, sw = -(-h // f), -(-w // f)
+    mask = np.zeros((sh, sw), np.float32)
+    cv2.fillPoly(mask, [cv2.convexHull(pts // f)], 1.0)
+    mask = cv2.GaussianBlur(mask, (0, 0), (max(w, h) * 0.01 + 1) / f)
+    mask = cv2.resize(mask, (sw * f, sh * f), interpolation=cv2.INTER_LINEAR)[:h, :w]
+    return _blend(img, mask * (0.55 * strength), 0), instances
 
 
 Op = Callable[..., tuple]

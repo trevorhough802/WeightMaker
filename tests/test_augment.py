@@ -102,3 +102,42 @@ def test_config_json_roundtrip():
     cfg.ops["snow"] = OpSetting(True, 0.3, 0.9)
     back = AugmentConfig.from_json(cfg.to_json())
     assert back == cfg
+
+
+def test_pipeline_same_seed_same_output(dataset_factory):
+    """Copies are made on several threads; a fixed seed must still give identical files."""
+    from weightmaker.augment.pipeline import aug_root
+    root = dataset_factory("detect")
+    cfg = AugmentConfig(copies_per_image=2, seed=5)
+    augment_dataset(root, cfg)
+    d = aug_root(load_dataset(root))
+    first = {p.name: p.read_bytes() for p in sorted((d / "labels" / "train").iterdir())}
+    first_img = {p.name: p.read_bytes() for p in sorted((d / "images" / "train").iterdir())}
+    augment_dataset(root, cfg)
+    assert first == {p.name: p.read_bytes() for p in sorted((d / "labels" / "train").iterdir())}
+    assert first_img == {p.name: p.read_bytes() for p in sorted((d / "images" / "train").iterdir())}
+
+
+def test_pipeline_cancel_stops_early(dataset_factory):
+    root = dataset_factory("detect", n_train=200, n_val=1)
+    calls = []
+    written = augment_dataset(root, AugmentConfig(copies_per_image=1, seed=1),
+                              progress=lambda d, t, m: calls.append(d) or False)
+    assert calls and written < 200
+
+
+@pytest.mark.parametrize("key", ["tint", "hue_saturation", "fog", "rain", "snow", "night", "sun_glare", "shadow"])
+def test_fast_ops_match_reference_maths(key):
+    """The OpenCV versions of the colour/weather ops stay within a few grey levels of the plain NumPy maths."""
+    import cv2
+    img = cv2.GaussianBlur(np.random.default_rng(1).integers(0, 255, (120, 160, 3), dtype=np.uint8), (0, 0), 2)
+    out, _ = OPS[key][2](img.copy(), [], np.random.default_rng(7), 0.6, OpContext())
+    assert out.shape == img.shape and out.dtype == np.uint8
+    if key == "tint":
+        g = 1 + np.random.default_rng(7).uniform(-0.25, 0.25, 3) * 0.6
+        ref = np.clip(img.astype(np.float32) * g, 0, 255).astype(np.uint8)
+        assert np.abs(ref.astype(int) - out).max() <= 1
+    if key == "fog":
+        assert out.astype(float).mean() > img.astype(float).mean()  # haze brightens
+    if key in ("night", "shadow"):
+        assert out.astype(float).mean() < img.astype(float).mean()

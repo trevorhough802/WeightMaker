@@ -141,3 +141,13 @@ def test_remove_class(tmp_path):
     lbl.write_text("0 0.5 0.5 0.1 0.1\n1 0.5 0.5 0.1 0.1\n")
     assert remove_class_from_labels(p.labels_dir, 0) >= 1
     assert lbl.read_text() == "0 0.5 0.5 0.1 0.1\n"
+
+
+def test_label_sizes_scans_folder(tmp_path):
+    from weightmaker.annotate.project import Project
+    p = Project.create(tmp_path, "sizes")
+    (p.labels_dir / "a.txt").write_text("0 0.5 0.5 0.1 0.1\n")
+    (p.labels_dir / "b.txt").write_text("")
+    (p.labels_dir / "notes.md").write_text("x")
+    sizes = p.label_sizes()
+    assert set(sizes) == {"a", "b"} and sizes["a"] > 0 and sizes["b"] == 0

@@ -8,7 +8,9 @@ validation score still measures the model on real, unaltered frames.
 from __future__ import annotations
 
 import json
+import os
 import shutil
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -54,6 +56,11 @@ class AugmentConfig:
             if k in ops:
                 ops[k] = OpSetting(**v)
         return cls(ops=ops, **d)
+
+
+def _workers() -> int:
+    # Leave a couple of cores for the window and the OS.
+    return max(1, min(24, (os.cpu_count() or 4) - 2))
 
 
 def _imread(path: Path):
@@ -168,24 +175,49 @@ def augment_dataset(dataset: str | Path | DatasetInfo, cfg: AugmentConfig,
     img_dir.mkdir(parents=True, exist_ok=True)
     lbl_dir.mkdir(parents=True, exist_ok=True)
     ctx = OpContext(flip_idx=info.flip_idx, task=info.task)
-    rng = np.random.default_rng(cfg.seed or None)
-    written, used = 0, []
-    total = len(originals)
-    for n, src in enumerate(originals):
+    # One independent random stream per source image, so the result for a
+    # fixed seed does not depend on which thread finishes first.
+    seeds = np.random.SeedSequence(cfg.seed or None).spawn(len(originals))
+
+    def work(n: int) -> int:
+        src = originals[n]
         img = _imread(src)
-        if img is not None:
-            h, w = img.shape[:2]
-            inst = read_labels(label_path_for(src), w, h, info.task, info.kpt_shape)
-            for i in range(cfg.copies_per_image):
-                out_img, out_inst, _ = augment_one(img.copy(), inst, cfg, rng, ctx)
-                name = f"{AUG_PREFIX}{src.stem}_{i}"
-                oh, ow = out_img.shape[:2]
-                _imwrite(img_dir / f"{name}.jpg", out_img)
-                write_labels(lbl_dir / f"{name}.txt", out_inst, ow, oh, info.task, info.kpt_shape)
-                written += 1
-            used.append(str(src.resolve()))
-        if progress and progress(n + 1, total, src.name) is False:
-            break
+        if img is None:
+            return -1
+        rng = np.random.default_rng(seeds[n])
+        h, w = img.shape[:2]
+        inst = read_labels(label_path_for(src), w, h, info.task, info.kpt_shape)
+        for i in range(cfg.copies_per_image):
+            out_img, out_inst, _ = augment_one(img.copy(), inst, cfg, rng, ctx)
+            name = f"{AUG_PREFIX}{src.stem}_{i}"
+            oh, ow = out_img.shape[:2]
+            _imwrite(img_dir / f"{name}.jpg", out_img)
+            write_labels(lbl_dir / f"{name}.txt", out_inst, ow, oh, info.task, info.kpt_shape)
+        return cfg.copies_per_image
+
+    # OpenCV and NumPy release the GIL while they work, so threads scale well
+    # across cores here (decode, augment and JPEG encode run in parallel).
+    written, done = 0, 0
+    total = len(originals)
+    ok: dict[int, bool] = {}
+    with ThreadPoolExecutor(max_workers=_workers()) as pool:
+        pending: dict = {}
+        nxt = 0
+        cancelled = False
+        while pending or (nxt < total and not cancelled):
+            while not cancelled and nxt < total and len(pending) < _workers() * 2:
+                pending[pool.submit(work, nxt)] = nxt
+                nxt += 1
+            finished, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for fut in finished:
+                n = pending.pop(fut)
+                k = fut.result()
+                ok[n] = k >= 0
+                written += max(k, 0)
+                done += 1
+                if progress and progress(done, total, originals[n].name) is False:
+                    cancelled = True
+    used = [str(originals[n].resolve()) for n in sorted(ok) if ok[n]]
     _write_aug_yaml(info, root)
     (root / "source.json").write_text(json.dumps(
         {"data_yaml": str(info.yaml_path.resolve()), "sources": used}, indent=2))

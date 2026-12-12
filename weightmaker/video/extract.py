@@ -15,10 +15,13 @@ the ``imageio-ffmpeg`` package), using NVDEC on NVIDIA GPUs when available.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
 import sys
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterator
@@ -68,7 +71,8 @@ def _thumb(img: np.ndarray) -> np.ndarray:
 
 def sharpness(img: np.ndarray) -> float:
     g = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-    return float(cv2.Laplacian(g, cv2.CV_64F).var())
+    _, std = cv2.meanStdDev(cv2.Laplacian(g, cv2.CV_32F))
+    return float(std[0, 0]) ** 2
 
 
 def _prefix(video: Path) -> str:
@@ -198,10 +202,10 @@ def _ffmpeg_frames(ffmpeg: str, video: Path, fps: float, width: int, height: int
         while idx < end:
             if is_cancelled and is_cancelled():
                 return
-            buf = proc.stdout.read(size)
-            if len(buf) < size:
+            frame = np.empty((height, width, 3), np.uint8)
+            if proc.stdout.readinto(memoryview(frame).cast("B")) < size:
                 break
-            yield idx, np.frombuffer(buf, np.uint8).reshape(height, width, 3).copy()
+            yield idx, frame
             idx += step
     finally:
         proc.stdout.close()
@@ -255,6 +259,21 @@ def extract_frames(
     last_thumb = None
     span = max(1, min(end, total or end) - start)
 
+    def save(frame: np.ndarray, path: Path) -> None:
+        if settings.max_side and max(frame.shape[:2]) > settings.max_side:
+            s = settings.max_side / max(frame.shape[:2])
+            frame = cv2.resize(frame, (round(frame.shape[1] * s), round(frame.shape[0] * s)),
+                               interpolation=cv2.INTER_AREA)
+        if not imwrite_unicode(path, frame, params):
+            raise IOError(f"Could not write {path}")
+
+    # Decoding stays on this thread (frames arrive in order, and the duplicate
+    # check needs the previous kept frame). Resizing, JPEG/PNG encoding and the
+    # disk write run on a few worker threads; OpenCV releases the GIL there.
+    # The queue is bounded so 4K frames can't pile up in memory.
+    workers = max(1, min(8, (os.cpu_count() or 4) // 2))
+    pending: deque[Future] = deque()
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="frame-writer")
     try:
         for cur, frame in frames:
             stats.frames_read += 1
@@ -264,16 +283,15 @@ def extract_frames(
                 continue
             if settings.dedupe_threshold > 0:
                 t = _thumb(frame)
-                if last_thumb is not None and float(np.abs(t - last_thumb).mean()) < settings.dedupe_threshold:
+                if last_thumb is not None and float(cv2.norm(t, last_thumb, cv2.NORM_L1)) / t.size \
+                        < settings.dedupe_threshold:
                     stats.skipped_duplicate += 1
                     continue
                 last_thumb = t
 
-            if settings.max_side and max(frame.shape[:2]) > settings.max_side:
-                s = settings.max_side / max(frame.shape[:2])
-                frame = cv2.resize(frame, (round(frame.shape[1] * s), round(frame.shape[0] * s)),
-                                   interpolation=cv2.INTER_AREA)
-            imwrite_unicode(out_dir / f"{prefix}_{cur:07d}{ext}", frame, params)
+            pending.append(pool.submit(save, frame, out_dir / f"{prefix}_{cur:07d}{ext}"))
+            while len(pending) > workers * 2:
+                pending.popleft().result()
             stats.saved += 1
             if progress:
                 progress(min(1.0, (cur - start) / span),
@@ -281,8 +299,13 @@ def extract_frames(
                          f"{stats.skipped_blurry} blurry skipped)")
             if settings.max_frames and stats.saved >= settings.max_frames:
                 break
+        while pending:
+            pending.popleft().result()
     finally:
         frames.close()
+        for f in pending:
+            f.cancel()
+        pool.shutdown(wait=True)
     if progress:
         progress(1.0, f"Done: {stats.saved} frames saved")
     return stats
