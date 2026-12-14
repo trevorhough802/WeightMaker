@@ -48,6 +48,7 @@ class ExtractStats:
     saved: int = 0
     skipped_duplicate: int = 0
     skipped_blurry: int = 0
+    skipped_existing: int = 0  # already in the folder (kept as-is so their labels stay valid)
     frames_read: int = 0
 
 
@@ -77,6 +78,24 @@ def sharpness(img: np.ndarray) -> float:
 
 def _prefix(video: Path) -> str:
     return re.sub(r"[^A-Za-z0-9_-]+", "_", video.stem)[:40].strip("_") or "frame"
+
+
+def _sane_fps(fps: float) -> float:
+    """OpenCV reports 0, NaN or absurd rates (e.g. 1000) for some WebM/VFR files."""
+    try:
+        fps = float(fps)
+    except (TypeError, ValueError):
+        return 30.0
+    return fps if 0.5 <= fps <= 480 else 30.0
+
+
+def _sane_count(n: float) -> int:
+    """OpenCV reports a negative or huge frame count for some WebM files; 0 means unknown."""
+    try:
+        n = int(n)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return n if 0 < n < 10**9 else 0
 
 
 FFMPEG_PACKAGE = "imageio-ffmpeg"
@@ -148,8 +167,8 @@ def video_info(video: Path) -> dict:
     if not cap.isOpened():
         raise IOError(f"Cannot open video: {video}")
     info = {
-        "fps": cap.get(cv2.CAP_PROP_FPS) or 30.0,
-        "frames": int(cap.get(cv2.CAP_PROP_FRAME_COUNT)),
+        "fps": _sane_fps(cap.get(cv2.CAP_PROP_FPS)),
+        "frames": _sane_count(cap.get(cv2.CAP_PROP_FRAME_COUNT)),
         "width": int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
         "height": int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
     }
@@ -230,8 +249,8 @@ def extract_frames(
     use_opencv = opencv_can_decode(video)
     if use_opencv:
         cap = cv2.VideoCapture(str(video))
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+        fps = _sane_fps(cap.get(cv2.CAP_PROP_FPS))
+        total = _sane_count(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         cap.release()
     else:
         ffmpeg = find_ffmpeg()
@@ -289,7 +308,13 @@ def extract_frames(
                     continue
                 last_thumb = t
 
-            pending.append(pool.submit(save, frame, out_dir / f"{prefix}_{cur:07d}{ext}"))
+            path = out_dir / f"{prefix}_{cur:07d}{ext}"
+            if path.exists():
+                # Re-extracting into an existing project: never overwrite a frame,
+                # since it may already have labels drawn on it.
+                stats.skipped_existing += 1
+                continue
+            pending.append(pool.submit(save, frame, path))
             while len(pending) > workers * 2:
                 pending.popleft().result()
             stats.saved += 1
