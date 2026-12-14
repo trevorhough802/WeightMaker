@@ -121,7 +121,8 @@ def _ffmpeg_probe(ffmpeg: str, video: Path) -> dict:
     m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", out)
     if m:
         info["duration"] = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
-    for line in out.splitlines():
+    lines = out.splitlines()
+    for i, line in enumerate(lines):
         if "Video:" not in line:
             continue
         m = re.search(r"Video: (\w+)", line)
@@ -132,9 +133,28 @@ def _ffmpeg_probe(ffmpeg: str, video: Path) -> dict:
         m = re.search(r"([\d.]+) fps", line) or re.search(r"([\d.]+) tbr", line)
         if m:
             info["fps"] = float(m[1]) or 30.0
+        # Phone videos are often stored landscape with a rotation tag. ffmpeg
+        # auto-rotates while decoding, so the frames it pipes out are HxW, not
+        # the coded WxH printed above. Reading them with the coded size would
+        # silently scramble every frame (the byte count is the same).
+        if _stream_rotation(lines[i + 1:]) % 180 == 90:
+            info["width"], info["height"] = info["height"], info["width"]
         break
     info["frames"] = int(round(info["duration"] * info["fps"]))
     return info
+
+
+def _stream_rotation(lines: list[str]) -> int:
+    """Rotation in degrees from the lines that follow a stream's ``Video:`` line
+    in ffmpeg's banner: ``displaymatrix: rotation of -90.00 degrees`` (ffmpeg 5+)
+    or ``rotate : 90`` (older builds). 0 when the stream has no rotation tag."""
+    for line in lines:
+        if re.match(r"\s*(Stream #|Input #|Output #|At least one)", line):
+            break
+        m = re.search(r"rotation of (-?[\d.]+) degrees", line) or re.search(r"^\s*rotate\s*:\s*(-?[\d.]+)", line)
+        if m:
+            return int(round(float(m[1]))) % 360
+    return 0
 
 
 def video_info(video: Path) -> dict:

@@ -3,6 +3,7 @@
 import subprocess
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from weightmaker.video import extract
@@ -81,3 +82,62 @@ def test_missing_decoder_gives_clear_error(tmp_path, monkeypatch):
     monkeypatch.setattr(extract, "find_ffmpeg", lambda: None)
     with pytest.raises(IOError, match="VP9/AV1"):
         extract_frames(tmp_path / "x.webm", tmp_path / "o", ExtractSettings())
+
+
+# --- Rotated phone videos through the ffmpeg path -------------------------------------------
+
+BANNER_ROTATED = """Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'phone.mp4':
+  Duration: 00:00:02.00, start: 0.000000, bitrate: 34 kb/s
+  Stream #0:0[0x1](und): Video: hevc (Main) (hvc1 / 0x31637668), yuv420p(tv), 1920x1080, 30 fps, 30 tbr (default)
+    Metadata:
+      handler_name    : VideoHandler
+    Side data:
+      displaymatrix: rotation of -90.00 degrees
+  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, stereo, fltp, 128 kb/s
+"""
+
+
+@pytest.mark.parametrize("tail, want", [
+    (["    Side data:", "      displaymatrix: rotation of -90.00 degrees"], 270),
+    (["    Metadata:", "      rotate          : 90"], 90),
+    (["      displaymatrix: rotation of 180.00 degrees"], 180),
+    (["    Metadata:", "      handler_name    : VideoHandler"], 0),
+    # A rotation tag on a later stream must not be applied to this one.
+    (["  Stream #0:1: Video: h264", "      displaymatrix: rotation of 90.00 degrees"], 0),
+])
+def test_stream_rotation(tail, want):
+    assert extract._stream_rotation(tail) == want
+
+
+def test_ffmpeg_probe_swaps_size_for_rotated_video(monkeypatch):
+    class R:
+        stderr = BANNER_ROTATED
+
+    monkeypatch.setattr(extract.subprocess, "run", lambda *a, **k: R())
+    info = extract._ffmpeg_probe("ffmpeg", Path("phone.mp4"))
+    assert (info["width"], info["height"]) == (1080, 1920)
+    assert info["fps"] == 30.0
+
+
+@pytest.mark.skipif(find_ffmpeg() is None, reason="ffmpeg not available")
+def test_ffmpeg_extract_rotated_video_is_not_scrambled(tmp_path, monkeypatch):
+    ffmpeg = find_ffmpeg()
+    flat = tmp_path / "flat.mp4"
+    rot = tmp_path / "rot.mp4"
+    subprocess.run([ffmpeg, "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=10",
+                    "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(flat)], check=True)
+    r = subprocess.run([ffmpeg, "-loglevel", "error", "-y", "-display_rotation", "90", "-i", str(flat),
+                        "-c", "copy", str(rot)])
+    if r.returncode:
+        pytest.skip("this ffmpeg cannot write a rotation tag")
+    monkeypatch.setattr(extract, "opencv_can_decode", lambda v: False)  # force the ffmpeg path
+    out = tmp_path / "frames"
+    stats = extract_frames(rot, out, ExtractSettings(every_seconds=0.5, dedupe_threshold=0, image_format="png"))
+    assert stats.saved >= 1
+    first = extract.imread_unicode(sorted(out.glob("*.png"))[0])
+    assert first.shape[:2] == (320, 180)
+    # Reference: the same frame decoded and rotated by ffmpeg itself.
+    raw = subprocess.run([ffmpeg, "-loglevel", "error", "-i", str(rot), "-frames:v", "1", "-f", "rawvideo",
+                          "-pix_fmt", "bgr24", "pipe:1"], capture_output=True, check=True).stdout
+    ref = np.frombuffer(raw, np.uint8).reshape(320, 180, 3)
+    assert float(np.abs(first.astype(int) - ref.astype(int)).mean()) < 2.0

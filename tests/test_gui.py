@@ -219,3 +219,32 @@ def test_failed_download_offers_ytdlp_update(app, monkeypatch):
     tab._download_failed = False
     tab._on_failed("Could not open video\n\nTraceback ...")
     assert len(asked) == 1 and warned == ["Could not open video"]
+
+
+def test_ensure_model_download_failure_is_reported_and_cleaned_up(tmp_path, monkeypatch):
+    import sys
+    import types
+    from pathlib import Path
+
+    from PySide6.QtWidgets import QMessageBox
+
+    from weightmaker.annotate import assist
+
+    monkeypatch.setattr(assist, "models_dir", lambda: tmp_path)
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(lambda *a, **k: QMessageBox.Yes))
+    warnings = []
+    monkeypatch.setattr(QMessageBox, "warning", staticmethod(lambda *a, **k: warnings.append(a[2])))
+
+    def failing_download(path):
+        Path(path).write_bytes(b"partial")  # half a file, then the connection drops
+        raise ConnectionError("Connection reset by peer")
+
+    fake = types.ModuleType("ultralytics.utils.downloads")
+    fake.attempt_download_asset = failing_download
+    for name in ("ultralytics", "ultralytics.utils"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    monkeypatch.setitem(sys.modules, "ultralytics.utils.downloads", fake)
+
+    assert assist.ensure_model("yolo26l.pt") is None
+    assert not (tmp_path / "yolo26l.pt").exists()
+    assert warnings and "Connection reset" in warnings[0]
