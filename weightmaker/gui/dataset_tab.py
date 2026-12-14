@@ -148,11 +148,11 @@ class DatasetTab(QWidget):
                  f"data.yaml: {r.data_yaml}",
                  f"Train images: {r.train}   Val images: {r.val}   Background (empty) images: {r.background}",
                  f"Frames skipped because they are not labeled yet: {r.skipped_unlabeled}"]
-        if r.bad_lines or r.unknown_class_lines:
-            shown = ", ".join(r.problem_files[:5]) + (" …" if len(r.problem_files) > 5 else "")
-            lines.append(f"Label lines left out: {r.bad_lines} unreadable, {r.unknown_class_lines} with a class "
-                         f"id this project doesn't have ({len(r.problem_files)} files: {shown}). "
-                         "Open those frames in Annotate to fix them.")
+        if r.clamped_lines:
+            lines.append(f"Labels slightly outside the image, clamped to the edge: {r.clamped_lines}")
+        if r.dropped_lines:
+            lines.append(f"Broken labels left out (unknown class or wrong format): {r.dropped_lines}"
+                         + (f"  in {', '.join(r.problem_files)}" if r.problem_files else ""))
         lines += ["", "Instances per class:"]
         for i, name in enumerate(self.project.classes):
             n = r.instances.get(i, 0)

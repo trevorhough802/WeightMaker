@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
-from weightmaker.annotate.dataset import BuildSettings, build_dataset
+from weightmaker.annotate.dataset import BuildSettings, build_dataset, clean_label_line
 from weightmaker.annotate.labels import Annotation, load_labels, parse_yolo_line, save_labels, to_yolo_line
 from weightmaker.annotate.project import (
     COCO_KEYPOINTS, Project, guess_flip_idx, remove_class_from_labels, safe_folder_name,
@@ -153,26 +153,6 @@ def test_label_sizes_scans_folder(tmp_path):
     assert set(sizes) == {"a", "b"} and sizes["a"] > 0 and sizes["b"] == 0
 
 
-def test_build_dataset_drops_bad_label_lines(tmp_path):
-    p = _project_with_frames(tmp_path, n=4)  # classes: car, person
-    imgs = p.images()
-    p.label_path(imgs[0]).write_text("0 0.5 0.5 0.1 0.1\ngarbage line\n7 0.5 0.5 0.1 0.1\n", encoding="utf-8")
-    p.label_path(imgs[1]).write_text("oops\n", encoding="utf-8")  # only broken lines
-    p.label_path(imgs[2]).write_text("1 0.5 0.5 0.1 0.1\n", encoding="utf-8")
-    p.label_path(imgs[3]).write_text("", encoding="utf-8")
-    r = build_dataset(p, BuildSettings(val_ratio=0))
-    assert r.bad_lines == 2 and r.unknown_class_lines == 1
-    assert sorted(r.problem_files) == sorted([p.label_path(imgs[0]).name, p.label_path(imgs[1]).name])
-    # the all-broken frame is left out rather than trained on as "no objects"
-    built = {f.stem for f in (p.dataset_dir / "images" / "train").iterdir()}
-    assert imgs[1].stem not in built and imgs[0].stem in built and r.background == 1
-    cleaned = (p.dataset_dir / "labels" / "train" / p.label_path(imgs[0]).name).read_text(encoding="utf-8")
-    assert cleaned == "0 0.5 0.5 0.1 0.1\n"
-    assert r.instances == {0: 1, 1: 1}
-    # the user's own label file is untouched
-    assert "garbage" in p.label_path(imgs[0]).read_text(encoding="utf-8")
-
-
 def test_build_dataset_replaces_read_only_files(tmp_path):
     import os
     import stat
@@ -205,8 +185,69 @@ def test_build_dataset_explains_locked_files(tmp_path, monkeypatch):
         build_dataset(p, BuildSettings())
 
 
-def test_build_dataset_small_project_never_empties_train(tmp_path):
-    p = _project_with_frames(tmp_path, n=5)  # 2 labeled frames, fewer than one block
+@pytest.mark.parametrize("line,task,expected", [
+    ("1 0.5 0.5 0.2 0.2", "detect", ("1 0.5 0.5 0.2 0.2", False)),
+    ("1.0 0.5 0.5 0.2 0.2", "detect", ("1 0.5 0.5 0.2 0.2", False)),
+    ("2 0.5 0.5 0.2 0.2", "detect", (None, False)),        # class id >= nc
+    ("-1 0.5 0.5 0.2 0.2", "detect", (None, False)),
+    ("car 0.5 0.5 0.2 0.2", "detect", (None, False)),      # not numbers
+    ("0 0.5 0.5 0.2", "detect", (None, False)),            # too few values
+    ("0 0.5 0.5 0 0.2", "detect", (None, False)),          # zero-size box
+    ("0 0.5 nan 0.2 0.2", "detect", (None, False)),
+    ("0 1.01 0.5 0.2 0.2", "detect", ("0 1.000000 0.5 0.2 0.2", True)),  # rounding past the edge
+    ("0 1.5 0.5 0.2 0.2", "detect", (None, False)),        # far outside
+    ("0 0.1 0.1 0.9 0.1 0.5 0.9", "detect", ("0 0.1 0.1 0.9 0.1 0.5 0.9", False)),  # polygon is fine
+    ("0 0.5 0.5 0.2 0.2", "segment", (None, False)),       # box in a segment project
+    ("1 0.1 0.1 0.9 0.1 0.5 -0.01", "segment", ("1 0.1 0.1 0.9 0.1 0.5 0.000000", True)),
+])
+def test_clean_label_line(line, task, expected):
+    assert clean_label_line(line, task, nc=2) == expected
+
+
+def test_clean_label_line_pose_keeps_visibility():
+    line = "0 0.5 0.5 0.4 0.4 " + "0.2 0.3 2 " + "0 0 0"
+    assert clean_label_line(line, "pose", nc=1, num_kpts=2) == (line.strip(), False)
+    assert clean_label_line("0 0.5 0.5 0.4 0.4 0.2 0.3 2", "pose", nc=1, num_kpts=2)[0] is None
+    # visibility 2 is not a coordinate, so it is not clamped to 1
+    out, clamped = clean_label_line("0 0.5 0.5 0.4 0.4 1.02 0.3 2 0 0 0", "pose", nc=1, num_kpts=2)
+    assert clamped and out.split()[5:8] == ["1.000000", "0.3", "2"]
+
+
+def test_build_dataset_drops_broken_labels(tmp_path):
+    p = Project.create(tmp_path, "broken", task="detect", classes=["car"])
+    for i in range(3):
+        cv2.imwrite(str(p.images_dir / f"f_{i}.jpg"), np.zeros((10, 10, 3), np.uint8))
+    p.label_path(p.images_dir / "f_0.jpg").write_text("0 0.5 0.5 0.2 0.2\n5 0.5 0.5 0.2 0.2\n")
+    p.label_path(p.images_dir / "f_1.jpg").write_text("0 1.02 0.5 0.2 0.2\n")
+    p.label_path(p.images_dir / "f_2.jpg").write_text("oops\n")
+    r = build_dataset(p, BuildSettings(val_ratio=0))
+    assert r.dropped_lines == 2 and r.clamped_lines == 1
+    assert r.problem_files == ["f_0.txt", "f_2.txt"]
+    assert r.instances[0] == 2 and 5 not in r.instances
+    assert r.background == 0  # f_2 had only a broken line: left out, not trained on as "no objects"
+    out = p.dataset_dir / "labels" / "train"
+    assert (out / "f_0.txt").read_text() == "0 0.5 0.5 0.2 0.2\n"
+    assert (out / "f_1.txt").read_text() == "0 1.000000 0.5 0.2 0.2\n"
+    assert not (out / "f_2.txt").exists()
+    # the project's own label files are left untouched
+    assert "5 0.5" in p.label_path(p.images_dir / "f_0.jpg").read_text()
+
+
+def test_deps_run_decodes_utf8_output():
+    import sys
+
+    from weightmaker import deps
+
+    out = deps._run([sys.executable, "-c", "print('\\u2501\\u2501 caf\\u00e9 \\u4e2d')"])
+    assert out.returncode == 0 and "caf\u00e9 \u4e2d" in out.stdout
+
+
+def test_build_dataset_small_project_keeps_train(tmp_path):
+    # fewer frames than one split block used to put everything in val
+    p = Project.create(tmp_path, "small", task="detect", classes=["car"])
+    for i in range(4):
+        cv2.imwrite(str(p.images_dir / f"f_{i}.jpg"), np.zeros((10, 10, 3), np.uint8))
+        p.label_path(p.images_dir / f"f_{i}.jpg").write_text("0 0.5 0.5 0.2 0.2\n")
     r = build_dataset(p, BuildSettings(val_ratio=0.2, block_size=10))
-    assert r.train == 2 and r.val == 2
-    assert any((p.dataset_dir / "images" / "train").iterdir())
+    assert r.train == 4 and r.val == 4
+    assert len(list((p.dataset_dir / "images" / "train").iterdir())) == 4

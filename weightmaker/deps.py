@@ -12,6 +12,8 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import json
+import os
 import shutil
 import subprocess
 import sys
@@ -43,6 +45,22 @@ TRAINING_PACKAGES = ["ultralytics>=8.4", "onnx>=1.12,<2", "onnxslim>=0.1.82", "o
 TORCH_PACKAGES = ["torch", "torchvision"]
 
 ConfirmFn = Callable[[str, str], bool]
+
+# Child processes started from the windowed app would each flash a console
+# window on Windows without this flag.
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
+    """subprocess.run with output captured as UTF-8 and no console window.
+
+    ``text=True`` alone decodes with the Windows ANSI code page, and pip/torch
+    print characters (progress bars, non-English paths) that code page can't
+    decode, which raised UnicodeDecodeError and aborted the install.
+    """
+    env = {**os.environ, "PYTHONIOENCODING": "utf-8", **kwargs.pop("env", {})}
+    return subprocess.run(cmd, capture_output=True, encoding="utf-8", errors="replace",
+                          creationflags=_NO_WINDOW, env=env, **kwargs)
 
 
 def _base_name(spec: str) -> str:
@@ -101,7 +119,11 @@ def pip_install(packages: list[str], index_url: str | None = None,
     if index_url:
         cmd += ["--index-url", index_url]
     log("Running: " + " ".join(cmd))
-    proc = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        proc = _run(cmd)
+    except OSError as exc:
+        log(f"Could not run pip: {exc}")
+        return False
     log(proc.stdout[-4000:])
     if proc.returncode != 0:
         log(proc.stderr[-4000:])
@@ -140,10 +162,8 @@ def nvidia_smi() -> str | None:
     if not exe:
         return None
     try:
-        out = subprocess.run(
-            [exe, "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"],
-            capture_output=True, text=True, timeout=10,
-        )
+        out = _run([exe, "--query-gpu=name,driver_version,memory.total", "--format=csv,noheader"],
+                   timeout=10)
         return out.stdout.strip() or None
     except (OSError, subprocess.SubprocessError):
         return None
@@ -191,9 +211,9 @@ def ensure_cuda_torch(parent=None, confirm: ConfirmFn | None = None,
             break
     # torch is already imported in this process if it was installed before;
     # the new build is only picked up by a fresh process.
-    out = subprocess.run(
+    out = _run(
         [sys.executable, "-c", "from weightmaker.deps import torch_cuda_status as s; ok,m=s(); print(int(ok)); print(m)"],
-        capture_output=True, text=True,
+        env={"PYTHONPATH": _pythonpath()},
     )
     lines = out.stdout.strip().splitlines() or ["0", out.stderr.strip()]
     return lines[0] == "1", "\n".join(lines[1:])
@@ -208,15 +228,24 @@ def probe_environment() -> dict:
         "print(json.dumps({'cuda_ok': ok, 'cuda_msg': msg, 'gpu': d.nvidia_smi(),"
         " 'missing': d.missing(d.TRAINING_PACKAGES)}))"
     )
-    from pathlib import Path
-    env = {**__import__("os").environ, "PYTHONPATH": str(Path(__file__).resolve().parent.parent)}
-    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env, timeout=300)
+    detail = ""
     try:
-        import json
+        out = _run([sys.executable, "-c", code], env={"PYTHONPATH": _pythonpath()}, timeout=300)
+        detail = out.stderr.strip()[-500:]
         return json.loads(out.stdout.strip().splitlines()[-1])
-    except (IndexError, ValueError):
-        return {"cuda_ok": False, "cuda_msg": out.stderr.strip()[-500:], "gpu": nvidia_smi(),
-                "missing": list(TRAINING_PACKAGES)}
+    except (IndexError, ValueError, OSError, subprocess.SubprocessError) as exc:
+        detail = detail or str(exc)
+        return {"cuda_ok": False, "cuda_msg": detail or "Checking PyTorch failed.", "gpu": nvidia_smi(),
+                "missing": missing(TRAINING_PACKAGES)}
+
+
+def _pythonpath() -> str:
+    """This package's parent folder first, so a child process imports this copy."""
+    from pathlib import Path
+
+    here = str(Path(__file__).resolve().parent.parent)
+    rest = os.environ.get("PYTHONPATH", "")
+    return here + (os.pathsep + rest if rest else "")
 
 
 def install(need_torch: bool, packages: list[str], log: Callable[[str], None] = print) -> bool:

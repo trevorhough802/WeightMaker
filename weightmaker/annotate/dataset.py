@@ -8,6 +8,7 @@ they are. We split in blocks of consecutive frames instead.
 from __future__ import annotations
 
 import json
+import math
 import os
 import random
 import shutil
@@ -33,13 +34,64 @@ class BuildReport:
     val: int = 0
     background: int = 0
     skipped_unlabeled: int = 0
-    # Label lines dropped from the built dataset because they could not be parsed
-    # (hand-edited or truncated files) or use a class id the project does not have.
-    bad_lines: int = 0
-    unknown_class_lines: int = 0
-    problem_files: list[str] = field(default_factory=list)
     instances: Counter = field(default_factory=Counter)
     data_yaml: Path | None = None
+    # Label lines Ultralytics would reject (it silently drops the whole image),
+    # so they are left out of the dataset copy and reported instead.
+    dropped_lines: int = 0
+    # Lines whose coordinates were slightly outside 0..1 and were clamped.
+    clamped_lines: int = 0
+    problem_files: list[str] = field(default_factory=list)  # first few, for the report
+
+
+def clean_label_line(line: str, task: str, nc: int, num_kpts: int = 0) -> tuple[str | None, bool]:
+    """Check one YOLO label line the way Ultralytics will.
+
+    Returns ``(line, clamped)``. ``line`` is None when the line can't be used
+    (not numbers, unknown class id, wrong number of values for the task).
+    Coordinates a little outside 0..1 (a box dragged to the image edge) are
+    clamped instead of dropped.
+    """
+    parts = line.split()
+    if not parts:
+        return None, False
+    try:
+        nums = [float(x) for x in parts]
+    except ValueError:
+        return None, False
+    if not all(math.isfinite(v) for v in nums):
+        return None, False
+    cls = nums[0]
+    if cls != int(cls) or not 0 <= cls < nc:
+        return None, False
+    n = len(nums) - 1
+    polygon = n >= 6 and n % 2 == 0
+    if task == "pose":
+        if n not in (4 + num_kpts * 3, 4 + num_kpts * 2):
+            return None, False
+        ndim = (n - 4) // num_kpts if num_kpts else 3
+        coord_idx = [1, 2, 3, 4] + [5 + i for i in range(n - 4) if ndim == 2 or i % 3 != 2]
+    elif task == "segment":
+        if not polygon:
+            return None, False
+        coord_idx = list(range(1, n + 1))
+    else:  # detect: a box, or a polygon (Ultralytics turns it into its box)
+        if n != 4 and not polygon:
+            return None, False
+        coord_idx = list(range(1, n + 1))
+    fixed: set[int] = set()
+    for i in coord_idx:
+        v = nums[i]
+        if v < 0 or v > 1:
+            if v < -0.05 or v > 1.05:  # far outside the image: a broken label, not rounding
+                return None, False
+            nums[i] = min(1.0, max(0.0, v))
+            fixed.add(i)
+    if task != "pose" and n == 4 and (nums[3] <= 0 or nums[4] <= 0):
+        return None, False  # zero-size box
+    parts[0] = str(int(cls))
+    out = [f"{nums[i]:.6f}" if i in fixed else parts[i] for i in range(n + 1)]
+    return " ".join(out), bool(fixed)
 
 
 def _link_or_copy(src: Path, dst: Path) -> None:
@@ -47,41 +99,6 @@ def _link_or_copy(src: Path, dst: Path) -> None:
         os.link(src, dst)
     except OSError:
         shutil.copy2(src, dst)
-
-
-def _clean_label_text(text: str, n_classes: int, report: BuildReport) -> tuple[str, bool]:
-    """Keep only well-formed label lines with a known class id.
-
-    Ultralytics rejects a whole image when one of its lines is malformed or uses a
-    class id >= nc, so we drop just the bad lines and count them for the report.
-    Returns the cleaned text and whether anything was dropped.
-    """
-    out: list[str] = []
-    dropped = False
-    for line in text.splitlines():
-        parts = line.split()
-        if not parts:
-            continue
-        try:
-            cls_f = float(parts[0])
-            for v in parts[1:]:
-                float(v)
-        except ValueError:
-            report.bad_lines += 1
-            dropped = True
-            continue
-        cls = int(cls_f)
-        if cls != cls_f or len(parts) < 5:
-            report.bad_lines += 1
-            dropped = True
-            continue
-        if not 0 <= cls < n_classes:
-            report.unknown_class_lines += 1
-            dropped = True
-            continue
-        report.instances[cls] += 1
-        out.append(" ".join(parts))
-    return "\n".join(out) + ("\n" if out else ""), dropped
 
 
 def _remove_tree(path: Path) -> None:
@@ -143,29 +160,43 @@ def write_data_yaml(project: Project, dataset_dir: Path) -> Path:
 
 def build_dataset(project: Project, settings: BuildSettings) -> BuildReport:
     report = BuildReport()
-    items: list[tuple[Path, Path, str]] = []
+    items: list[tuple[Path, str]] = []
+    nc = len(project.classes)
+    nk = len(project.keypoints.names) if project.task == "pose" else 0
     sizes = project.label_sizes()  # one directory scan instead of a stat per frame
-    n_classes = len(project.classes)
     for img in project.images():
+        lbl = project.label_path(img)
         if img.stem not in sizes:
             report.skipped_unlabeled += 1
             continue
-        lbl = project.label_path(img)
         try:
-            raw = lbl.read_text(encoding="utf-8", errors="replace")
+            text = lbl.read_text(encoding="utf-8", errors="replace").strip()
         except OSError:
             report.skipped_unlabeled += 1
             continue
-        text, dropped = _clean_label_text(raw, n_classes, report)
-        if dropped:
+        good: list[str] = []
+        bad = False
+        for line in text.splitlines():
+            if not line.strip():
+                continue
+            cleaned, clamped = clean_label_line(line, project.task, nc, nk)
+            if cleaned is None:
+                report.dropped_lines += 1
+                bad = True
+                continue
+            if clamped:
+                report.clamped_lines += 1
+            good.append(cleaned)
+            report.instances[int(cleaned.split(maxsplit=1)[0])] += 1
+        if bad and len(report.problem_files) < 10:
             report.problem_files.append(lbl.name)
-        if not text:
-            if dropped:  # every line was broken: don't teach the model this frame is empty
+        if not good:
+            if bad:  # every line was broken: don't teach the model this frame has no objects
                 continue
             if not settings.include_background:
                 continue
             report.background += 1
-        items.append((img, lbl, text))
+        items.append((img, "\n".join(good) + ("\n" if good else "")))
 
     if not items:
         raise ValueError("No annotated frames yet. Annotate some frames (or mark them as empty) first.")
@@ -186,8 +217,8 @@ def build_dataset(project: Project, settings: BuildSettings) -> BuildReport:
         val_blocks.add(b)
         count += len(blocks[b])
     if len(val_blocks) == len(blocks):  # never leave train empty
-        # With a single block (fewer frames than block_size) this empties val, and the
-        # tiny-dataset fallback below reuses train for val instead.
+        # With a single block (fewer frames than the block size) this empties
+        # val, and the tiny-dataset fallback below reuses train for val.
         val_blocks.discard(order[-1])
 
     out = project.dataset_dir
@@ -199,9 +230,9 @@ def build_dataset(project: Project, settings: BuildSettings) -> BuildReport:
 
     for bi, block in enumerate(blocks):
         split = "val" if bi in val_blocks else "train"
-        for img, lbl, text in block:
+        for img, label_text in block:
             _link_or_copy(img, out / "images" / split / img.name)
-            (out / "labels" / split / lbl.name).write_text(text, encoding="utf-8")
+            (out / "labels" / split / (img.stem + ".txt")).write_text(label_text, encoding="utf-8")
             setattr(report, split, getattr(report, split) + 1)
 
     if report.val == 0:  # Ultralytics needs a val set; reuse train when the dataset is tiny.

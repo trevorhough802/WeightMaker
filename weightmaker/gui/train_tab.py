@@ -68,6 +68,9 @@ class TrainTab(QWidget):
         self.last_save_dir: str = ""
         self.last_onnx: str = ""
         self._pending: TrainConfig | None = None
+        self._out_buf = b""          # worker output not yet ended by a newline
+        self._stopped = False        # True when the user pressed Stop
+        self._last_error = ""        # message of the worker's last @@error event
 
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
@@ -450,6 +453,12 @@ class TrainTab(QWidget):
         p.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         p.readyReadStandardOutput.connect(self._read)
         p.finished.connect(self._finished)
+        p.errorOccurred.connect(self._process_error)
+        # Fresh state per run, so a failed run never reports an older run's ONNX file.
+        self._out_buf = b""
+        self._stopped = False
+        self._last_error = ""
+        self.last_onnx = ""
         return p
 
     def _launch(self, cfg: TrainConfig):
@@ -470,8 +479,12 @@ class TrainTab(QWidget):
         if not f:
             return
         cfg = self.config()
-        if deps.missing(deps.TRAINING_PACKAGES) and not deps.ensure_packages(
-                deps.TRAINING_PACKAGES, self, "ONNX export needs these packages."):
+        # CUDA PyTorch first, as for training: otherwise installing ultralytics
+        # pulls the CPU-only torch from PyPI on Windows.
+        if deps.missing(deps.TRAINING_PACKAGES) and not (
+                deps.ensure_torch(self)
+                and deps.ensure_packages(deps.TRAINING_PACKAGES, self, "ONNX export needs these packages.")):
+            self.status.setText("Cancelled: export needs packages that were not installed.")
             return
         exp_path = app_data_dir() / "last_run" / "export.json"
         exp_path.parent.mkdir(exist_ok=True)
@@ -485,12 +498,27 @@ class TrainTab(QWidget):
 
     def stop(self):
         if self.proc and self.proc.state() != QProcess.ProcessState.NotRunning:
+            self._stopped = True
             self.proc.kill()
             self._append("Stopped. Use 'Resume a run…' and pick weights/last.pt to continue.")
 
     def _read(self):
-        data = bytes(self.proc.readAllStandardOutput()).decode("utf-8", "replace")
-        for line in data.replace("\r", "\n").splitlines():
+        # A read can end in the middle of a line (or of a UTF-8 character), so
+        # keep the unfinished tail until the rest arrives; otherwise "@@" event
+        # lines get cut in two and the progress/ONNX events are lost.
+        self._out_buf += bytes(self.proc.readAllStandardOutput())
+        *done, self._out_buf = self._out_buf.replace(b"\r", b"\n").split(b"\n")
+        self._handle_lines(done)
+
+    def _flush_output(self):
+        if self.proc is not None:
+            self._out_buf += bytes(self.proc.readAllStandardOutput())
+        rest, self._out_buf = self._out_buf, b""
+        self._handle_lines(rest.replace(b"\r", b"\n").split(b"\n"))
+
+    def _handle_lines(self, raw_lines: list[bytes]):
+        for raw in raw_lines:
+            line = raw.decode("utf-8", "replace")
             if line.startswith("@@"):
                 self._event(line)
             elif line.strip():
@@ -527,12 +555,28 @@ class TrainTab(QWidget):
                 self.last_save_dir = str(Path(d["path"]).parent)
                 self.open_btn.setEnabled(True)
         elif kind == "error":
+            self._last_error = d["message"]
             self.status.setText("Error: " + d["message"])
 
-    def _finished(self, code: int, _status):
+    def _process_error(self, err):
+        if err == QProcess.ProcessError.FailedToStart:
+            self._set_running(False)
+            self.status.setText("Error: could not start the training worker.")
+            QMessageBox.critical(self, "Training", f"Could not start {sys.executable}:\n{self.proc.errorString()}")
+
+    def _finished(self, code: int, status):
+        self._flush_output()
         self._set_running(False)
-        if code == 0:
-            msg = "Finished."
-            if self.last_onnx:
-                msg += f"\n\nONNX model:\n{self.last_onnx}"
-            QMessageBox.information(self, "Training", msg)
+        if self._stopped:
+            self.status.setText("Stopped.")
+            return
+        if code != 0 or status == QProcess.ExitStatus.CrashExit:
+            msg = self._last_error or (f"The worker exited with code {code}. "
+                                       "The log above shows what happened.")
+            self.status.setText("Error: " + msg)
+            QMessageBox.critical(self, "Training stopped with an error", msg)
+            return
+        msg = "Finished."
+        if self.last_onnx:
+            msg += f"\n\nONNX model:\n{self.last_onnx}"
+        QMessageBox.information(self, "Training", msg)
