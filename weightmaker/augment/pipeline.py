@@ -8,6 +8,7 @@ validation score still measures the model on real, unaltered frames.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -21,6 +22,8 @@ import yaml
 
 from .labels import DatasetInfo, Instance, label_path_for, load_dataset, read_labels, write_labels
 from .ops import OPS, ORDER, OpContext
+
+log = logging.getLogger(__name__)
 
 AUG_PREFIX = "aug_"
 
@@ -115,7 +118,7 @@ def base_dataset(path: str | Path) -> DatasetInfo:
     info = load_dataset(path)
     src = info.yaml_path.parent / "source.json"
     if src.exists():
-        return load_dataset(json.loads(src.read_text())["data_yaml"])
+        return load_dataset(json.loads(src.read_text(encoding="utf-8"))["data_yaml"])
     return info
 
 
@@ -124,7 +127,7 @@ def stale_reason(info: DatasetInfo) -> str:
     man = aug_root(info) / "source.json"
     if not man.exists():
         return ""
-    m = json.loads(man.read_text())
+    m = json.loads(man.read_text(encoding="utf-8"))
     train = {str(p.resolve()) for p in info.train_images}
     val_names = {p.name for p in info.val_images}
     used = set(m.get("sources", []))
@@ -137,7 +140,7 @@ def stale_reason(info: DatasetInfo) -> str:
 
 
 def _write_aug_yaml(info: DatasetInfo, root: Path) -> Path:
-    src = yaml.safe_load(info.yaml_path.read_text()) or {}
+    src = yaml.safe_load(info.yaml_path.read_text(encoding="utf-8")) or {}
     base = info.root
 
     def absolute(entry):
@@ -152,8 +155,13 @@ def _write_aug_yaml(info: DatasetInfo, root: Path) -> Path:
         cfg["test"] = absolute(src["test"])
     cfg["task"] = info.task
     out = root / "data.yaml"
-    out.write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True))
+    out.write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True), encoding="utf-8")
     return out
+
+
+def _write_manifest(info: DatasetInfo, root: Path, used: list[str]) -> None:
+    (root / "source.json").write_text(json.dumps(
+        {"data_yaml": str(info.yaml_path.resolve()), "sources": used}, indent=2), encoding="utf-8")
 
 
 def augment_dataset(dataset: str | Path | DatasetInfo, cfg: AugmentConfig,
@@ -174,12 +182,23 @@ def augment_dataset(dataset: str | Path | DatasetInfo, cfg: AugmentConfig,
     img_dir, lbl_dir = root / "images" / "train", root / "labels" / "train"
     img_dir.mkdir(parents=True, exist_ok=True)
     lbl_dir.mkdir(parents=True, exist_ok=True)
+    # Mark the folder as ours straight away: if this run fails part-way,
+    # remove_augmented() can still clear its leftovers next time instead of
+    # them silently ending up in the train split.
+    _write_manifest(info, root, [])
     ctx = OpContext(flip_idx=info.flip_idx, task=info.task)
     # One independent random stream per source image, so the result for a
     # fixed seed does not depend on which thread finishes first.
     seeds = np.random.SeedSequence(cfg.seed or None).spawn(len(originals))
 
     def work(n: int) -> int:
+        try:
+            return _augment_image(n)
+        except Exception:  # noqa: BLE001 - one bad image must not stop the whole run
+            log.exception("Skipped %s while augmenting", originals[n])
+            return -1
+
+    def _augment_image(n: int) -> int:
         src = originals[n]
         img = _imread(src)
         if img is None:
@@ -219,9 +238,8 @@ def augment_dataset(dataset: str | Path | DatasetInfo, cfg: AugmentConfig,
                     cancelled = True
     used = [str(originals[n].resolve()) for n in sorted(ok) if ok[n]]
     _write_aug_yaml(info, root)
-    (root / "source.json").write_text(json.dumps(
-        {"data_yaml": str(info.yaml_path.resolve()), "sources": used}, indent=2))
-    (root / "augment_settings.json").write_text(cfg.to_json())
+    _write_manifest(info, root, used)
+    (root / "augment_settings.json").write_text(cfg.to_json(), encoding="utf-8")
     return written
 
 
@@ -240,7 +258,7 @@ def load_settings(info: DatasetInfo) -> AugmentConfig | None:
     for p in (aug_root(info) / "augment_settings.json", info.root / "augment_settings.json"):
         if p.exists():
             try:
-                return AugmentConfig.from_json(p.read_text())
+                return AugmentConfig.from_json(p.read_text(encoding="utf-8"))
             except (ValueError, TypeError):
                 pass
     return None

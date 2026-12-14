@@ -465,7 +465,7 @@ class TrainTab(QWidget):
         run_dir = app_data_dir() / "last_run"
         run_dir.mkdir(exist_ok=True)
         cfg_path = run_dir / "train_config.json"
-        cfg_path.write_text(cfg.to_json())
+        cfg_path.write_text(cfg.to_json(), encoding="utf-8")
         self.log.clear()
         self.progress.setRange(0, cfg.epochs)
         self.progress.setValue(0)
@@ -489,7 +489,7 @@ class TrainTab(QWidget):
         exp_path = app_data_dir() / "last_run" / "export.json"
         exp_path.parent.mkdir(exist_ok=True)
         from dataclasses import asdict
-        exp_path.write_text(json.dumps(asdict(cfg.export)))
+        exp_path.write_text(json.dumps(asdict(cfg.export)), encoding="utf-8")
         self.log.clear()
         self.proc = self._worker_process()
         self._set_running(True)
