@@ -151,3 +151,62 @@ def test_label_sizes_scans_folder(tmp_path):
     (p.labels_dir / "notes.md").write_text("x")
     sizes = p.label_sizes()
     assert set(sizes) == {"a", "b"} and sizes["a"] > 0 and sizes["b"] == 0
+
+
+def test_build_dataset_drops_bad_label_lines(tmp_path):
+    p = _project_with_frames(tmp_path, n=4)  # classes: car, person
+    imgs = p.images()
+    p.label_path(imgs[0]).write_text("0 0.5 0.5 0.1 0.1\ngarbage line\n7 0.5 0.5 0.1 0.1\n", encoding="utf-8")
+    p.label_path(imgs[1]).write_text("oops\n", encoding="utf-8")  # only broken lines
+    p.label_path(imgs[2]).write_text("1 0.5 0.5 0.1 0.1\n", encoding="utf-8")
+    p.label_path(imgs[3]).write_text("", encoding="utf-8")
+    r = build_dataset(p, BuildSettings(val_ratio=0))
+    assert r.bad_lines == 2 and r.unknown_class_lines == 1
+    assert sorted(r.problem_files) == sorted([p.label_path(imgs[0]).name, p.label_path(imgs[1]).name])
+    # the all-broken frame is left out rather than trained on as "no objects"
+    built = {f.stem for f in (p.dataset_dir / "images" / "train").iterdir()}
+    assert imgs[1].stem not in built and imgs[0].stem in built and r.background == 1
+    cleaned = (p.dataset_dir / "labels" / "train" / p.label_path(imgs[0]).name).read_text(encoding="utf-8")
+    assert cleaned == "0 0.5 0.5 0.1 0.1\n"
+    assert r.instances == {0: 1, 1: 1}
+    # the user's own label file is untouched
+    assert "garbage" in p.label_path(imgs[0]).read_text(encoding="utf-8")
+
+
+def test_build_dataset_replaces_read_only_files(tmp_path):
+    import os
+    import stat
+    p = _project_with_frames(tmp_path, n=4)
+    build_dataset(p, BuildSettings())
+    f = next((p.dataset_dir / "labels" / "train").iterdir())
+    os.chmod(f, stat.S_IREAD)
+    r = build_dataset(p, BuildSettings())
+    assert r.data_yaml.exists()
+
+
+def test_remove_class_keeps_malformed_lines(tmp_path):
+    p = _project_with_frames(tmp_path, n=4)
+    lbl = p.label_path(p.images_dir / "f_0001.jpg")
+    lbl.write_text("0 0.5 0.5 0.1 0.1\nbad line\n1 0.5 0.5 0.1 0.1\n", encoding="utf-8")
+    assert remove_class_from_labels(p.labels_dir, 0) >= 1
+    assert lbl.read_text(encoding="utf-8") == "bad line\n0 0.5 0.5 0.1 0.1\n"
+
+
+def test_build_dataset_explains_locked_files(tmp_path, monkeypatch):
+    import os
+    p = _project_with_frames(tmp_path, n=4)
+    build_dataset(p, BuildSettings())
+
+    def locked(path, *a, **k):
+        raise PermissionError(13, "The process cannot access the file", str(path))
+
+    monkeypatch.setattr(os, "unlink", locked)
+    with pytest.raises(OSError, match="Stop any training run"):
+        build_dataset(p, BuildSettings())
+
+
+def test_build_dataset_small_project_never_empties_train(tmp_path):
+    p = _project_with_frames(tmp_path, n=5)  # 2 labeled frames, fewer than one block
+    r = build_dataset(p, BuildSettings(val_ratio=0.2, block_size=10))
+    assert r.train == 2 and r.val == 2
+    assert any((p.dataset_dir / "images" / "train").iterdir())

@@ -118,8 +118,8 @@ class DatasetTab(QWidget):
         if not self.project:
             return
         imgs = self.project.images()
-        sizes = [self.project.label_path(i).stat().st_size if self.project.label_path(i).exists() else -1
-                 for i in imgs]
+        label_sizes = self.project.label_sizes()  # one directory scan, not two stats per frame
+        sizes = [label_sizes.get(i.stem, -1) for i in imgs]
         labeled = sum(sz >= 0 for sz in sizes)
         self.stats["frames"].setText(str(len(imgs)))
         self.stats["labeled"].setText(str(labeled))
@@ -147,8 +147,13 @@ class DatasetTab(QWidget):
         lines = [f"Dataset written to {self.project.dataset_dir}",
                  f"data.yaml: {r.data_yaml}",
                  f"Train images: {r.train}   Val images: {r.val}   Background (empty) images: {r.background}",
-                 f"Frames skipped because they are not labeled yet: {r.skipped_unlabeled}",
-                 "", "Instances per class:"]
+                 f"Frames skipped because they are not labeled yet: {r.skipped_unlabeled}"]
+        if r.bad_lines or r.unknown_class_lines:
+            shown = ", ".join(r.problem_files[:5]) + (" …" if len(r.problem_files) > 5 else "")
+            lines.append(f"Label lines left out: {r.bad_lines} unreadable, {r.unknown_class_lines} with a class "
+                         f"id this project doesn't have ({len(r.problem_files)} files: {shown}). "
+                         "Open those frames in Annotate to fix them.")
+        lines += ["", "Instances per class:"]
         for i, name in enumerate(self.project.classes):
             n = r.instances.get(i, 0)
             lines.append(f"  {i}: {name:<24} {n}" + ("   ← no examples yet" if n == 0 else ""))

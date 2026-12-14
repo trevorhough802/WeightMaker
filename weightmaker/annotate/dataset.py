@@ -11,6 +11,7 @@ import json
 import os
 import random
 import shutil
+import stat
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -32,6 +33,11 @@ class BuildReport:
     val: int = 0
     background: int = 0
     skipped_unlabeled: int = 0
+    # Label lines dropped from the built dataset because they could not be parsed
+    # (hand-edited or truncated files) or use a class id the project does not have.
+    bad_lines: int = 0
+    unknown_class_lines: int = 0
+    problem_files: list[str] = field(default_factory=list)
     instances: Counter = field(default_factory=Counter)
     data_yaml: Path | None = None
 
@@ -41,6 +47,67 @@ def _link_or_copy(src: Path, dst: Path) -> None:
         os.link(src, dst)
     except OSError:
         shutil.copy2(src, dst)
+
+
+def _clean_label_text(text: str, n_classes: int, report: BuildReport) -> tuple[str, bool]:
+    """Keep only well-formed label lines with a known class id.
+
+    Ultralytics rejects a whole image when one of its lines is malformed or uses a
+    class id >= nc, so we drop just the bad lines and count them for the report.
+    Returns the cleaned text and whether anything was dropped.
+    """
+    out: list[str] = []
+    dropped = False
+    for line in text.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        try:
+            cls_f = float(parts[0])
+            for v in parts[1:]:
+                float(v)
+        except ValueError:
+            report.bad_lines += 1
+            dropped = True
+            continue
+        cls = int(cls_f)
+        if cls != cls_f or len(parts) < 5:
+            report.bad_lines += 1
+            dropped = True
+            continue
+        if not 0 <= cls < n_classes:
+            report.unknown_class_lines += 1
+            dropped = True
+            continue
+        report.instances[cls] += 1
+        out.append(" ".join(parts))
+    return "\n".join(out) + ("\n" if out else ""), dropped
+
+
+def _remove_tree(path: Path) -> None:
+    """shutil.rmtree that also removes read-only files (common on Windows after copying from
+    a USB drive or a synced folder) and explains locked files instead of a bare WinError."""
+    stuck: list[str] = []
+
+    def _retry_writable(func, p, exc):
+        try:
+            os.chmod(p, stat.S_IWRITE)
+            func(p)
+        except OSError:
+            stuck.append(str(p))
+            raise exc[1] if isinstance(exc, tuple) else exc
+
+    try:
+        try:
+            shutil.rmtree(path, onexc=_retry_writable)  # Python 3.12+
+        except TypeError:
+            shutil.rmtree(path, onerror=_retry_writable)
+    except OSError as exc:
+        where = stuck[0] if stuck else (exc.filename or path)
+        raise OSError(
+            f"Could not replace the old dataset folder {path}: {where} is in use or protected. "
+            "Stop any training run that uses this dataset and close File Explorer or image viewers "
+            "showing it, then build again.") from exc
 
 
 def _yaml_str(s: str) -> str:
@@ -76,21 +143,29 @@ def write_data_yaml(project: Project, dataset_dir: Path) -> Path:
 
 def build_dataset(project: Project, settings: BuildSettings) -> BuildReport:
     report = BuildReport()
-    items: list[tuple[Path, Path]] = []
+    items: list[tuple[Path, Path, str]] = []
+    sizes = project.label_sizes()  # one directory scan instead of a stat per frame
+    n_classes = len(project.classes)
     for img in project.images():
-        lbl = project.label_path(img)
-        if not lbl.exists():
+        if img.stem not in sizes:
             report.skipped_unlabeled += 1
             continue
-        text = lbl.read_text(encoding="utf-8").strip()
+        lbl = project.label_path(img)
+        try:
+            raw = lbl.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            report.skipped_unlabeled += 1
+            continue
+        text, dropped = _clean_label_text(raw, n_classes, report)
+        if dropped:
+            report.problem_files.append(lbl.name)
         if not text:
+            if dropped:  # every line was broken: don't teach the model this frame is empty
+                continue
             if not settings.include_background:
                 continue
             report.background += 1
-        for line in text.splitlines():
-            if line.split():
-                report.instances[int(float(line.split()[0]))] += 1
-        items.append((img, lbl))
+        items.append((img, lbl, text))
 
     if not items:
         raise ValueError("No annotated frames yet. Annotate some frames (or mark them as empty) first.")
@@ -110,21 +185,23 @@ def build_dataset(project: Project, settings: BuildSettings) -> BuildReport:
             break
         val_blocks.add(b)
         count += len(blocks[b])
-    if len(val_blocks) == len(blocks) and len(blocks) > 1:  # never leave train empty
+    if len(val_blocks) == len(blocks):  # never leave train empty
+        # With a single block (fewer frames than block_size) this empties val, and the
+        # tiny-dataset fallback below reuses train for val instead.
         val_blocks.discard(order[-1])
 
     out = project.dataset_dir
     if out.exists():
-        shutil.rmtree(out)
+        _remove_tree(out)
     for split in ("train", "val"):
         (out / "images" / split).mkdir(parents=True)
         (out / "labels" / split).mkdir(parents=True)
 
     for bi, block in enumerate(blocks):
         split = "val" if bi in val_blocks else "train"
-        for img, lbl in block:
+        for img, lbl, text in block:
             _link_or_copy(img, out / "images" / split / img.name)
-            shutil.copy2(lbl, out / "labels" / split / lbl.name)
+            (out / "labels" / split / lbl.name).write_text(text, encoding="utf-8")
             setattr(report, split, getattr(report, split) + 1)
 
     if report.val == 0:  # Ultralytics needs a val set; reuse train when the dataset is tiny.
