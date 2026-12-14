@@ -284,11 +284,15 @@ class VideoTab(QWidget):
         settings = self._settings()
         url, max_h, local = self.url.text().strip(), self.max_h.currentData(), Path(self.file.text())
 
+        self._download_failed = False
+
         def job(progress, is_cancelled):
             if use_url:
                 from weightmaker.video.download import download_video
 
+                self._download_failed = True  # cleared once the download succeeds
                 res = download_video(url, project.source_dir, max_h, progress, is_cancelled)
+                self._download_failed = False
                 codec = f", {res.vcodec.split('.')[0]}" if res.vcodec else ""
                 progress(0.0, f"Downloaded '{res.title}' ({res.width}x{res.height} @ {res.fps} fps{codec})")
                 video = res.path
@@ -331,5 +335,40 @@ class VideoTab(QWidget):
         self._log(f"Failed: {msg}")
         self.bar.setValue(0)
         self.bar_status.setText("Cancelled." if msg == "Cancelled" else "Stopped with an error. See the activity log.")
-        if msg != "Cancelled":
+        if msg == "Cancelled":
+            return
+        if getattr(self, "_download_failed", False):
+            self._offer_ytdlp_update(msg.split("\n\n")[0])
+        else:
             QMessageBox.warning(self, "Video", msg.split("\n\n")[0])
+
+    def _offer_ytdlp_update(self, error: str) -> None:
+        """YouTube changes often and an old yt-dlp is the usual reason a download
+        fails, but yt-dlp is only installed when missing, never updated. Offer
+        the update (asking first, as for every download)."""
+        from importlib.metadata import PackageNotFoundError, version
+
+        try:
+            current = version("yt-dlp")
+        except PackageNotFoundError:
+            current = "unknown"
+        text = (f"{error}\n\nYouTube changes often, and an out-of-date yt-dlp (yours is {current}) is the "
+                "most common reason downloads fail.\n\nDownload the newest yt-dlp from PyPI now? "
+                "Restart WeightMaker afterwards, then try again.")
+        if QMessageBox.question(self, "Download failed", text) != QMessageBox.StandardButton.Yes:
+            return
+        from PySide6.QtGui import QGuiApplication
+
+        from weightmaker import deps
+
+        self._log(f"Updating yt-dlp (installed: {current})…")
+        QGuiApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            ok = deps.pip_install(["yt-dlp[default]"], log=lambda m: self._log(m.strip()) if m.strip() else None)
+        finally:
+            QGuiApplication.restoreOverrideCursor()
+        if ok:
+            QMessageBox.information(self, "yt-dlp updated",
+                                    "yt-dlp is up to date. Restart WeightMaker, then start the download again.")
+        else:
+            QMessageBox.warning(self, "yt-dlp update failed", "The update failed. See the activity log.")
