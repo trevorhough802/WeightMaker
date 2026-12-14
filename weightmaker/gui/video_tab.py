@@ -324,7 +324,9 @@ class VideoTab(QWidget):
         self.go.setEnabled(True)
         self.cancel.setEnabled(False)
         self._log(f"Saved {stats.saved} frames to {project.images_dir} "
-                  f"(skipped {stats.skipped_duplicate} near-duplicates, {stats.skipped_blurry} blurry).")
+                  f"(skipped {stats.skipped_duplicate} near-duplicates, {stats.skipped_blurry} blurry"
+                  + (f", kept {stats.skipped_existing} frames already in the project" if stats.skipped_existing else "")
+                  + ").")
         self.bar.setValue(1000)
         self.bar_status.setText(f"Done. Saved {stats.saved} frames.")
         self.project_ready.emit(project)

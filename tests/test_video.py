@@ -141,3 +141,61 @@ def test_ffmpeg_extract_rotated_video_is_not_scrambled(tmp_path, monkeypatch):
                           "-pix_fmt", "bgr24", "pipe:1"], capture_output=True, check=True).stdout
     ref = np.frombuffer(raw, np.uint8).reshape(320, 180, 3)
     assert float(np.abs(first.astype(int) - ref.astype(int)).mean()) < 2.0
+
+def _write_test_video(path: Path, frames: int = 20) -> None:
+    import cv2
+    import numpy as np
+
+    vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 10, (64, 48))
+    for i in range(frames):
+        img = np.zeros((48, 64, 3), np.uint8)
+        img[:, (i * 3) % 64:] = (i * 12) % 255  # changes every frame, so dedupe keeps it
+        vw.write(img)
+    vw.release()
+
+
+def test_reextract_never_overwrites_existing_frames(tmp_path):
+    vid = tmp_path / "clip.avi"
+    _write_test_video(vid)
+    out = tmp_path / "images"
+    settings = ExtractSettings(every_seconds=0.5, dedupe_threshold=0)
+    first = extract_frames(vid, out, settings)
+    assert first.saved > 0 and first.skipped_existing == 0
+    marked = sorted(out.iterdir())[0]
+    marked.write_bytes(b"labelled original")
+    again = extract_frames(vid, out, settings)
+    assert again.saved == 0 and again.skipped_existing == first.saved
+    assert marked.read_bytes() == b"labelled original"
+
+
+@pytest.mark.parametrize("raw, want", [(-9223372036854775808, 0), (0, 0), (float("nan"), 0), (1500, 1500)])
+def test_sane_frame_count(raw, want):
+    assert extract._sane_count(raw) == want
+
+
+@pytest.mark.parametrize("raw, want", [(0, 30.0), (float("nan"), 30.0), (1000, 30.0), (59.94, 59.94)])
+def test_sane_fps(raw, want):
+    assert extract._sane_fps(raw) == want
+
+
+def test_bogus_opencv_frame_count_still_extracts(tmp_path, monkeypatch):
+    import cv2
+
+    vid = tmp_path / "clip.avi"
+    _write_test_video(vid)
+    real_cap = cv2.VideoCapture
+
+    class Cap:  # wraps the real capture; reports a negative frame count like some WebM files
+        def __init__(self, *a):
+            self._cap = real_cap(*a)
+
+        def get(self, prop):
+            return -9223372036854775808 if prop == cv2.CAP_PROP_FRAME_COUNT else self._cap.get(prop)
+
+        def __getattr__(self, name):
+            return getattr(self._cap, name)
+
+    monkeypatch.setattr(extract.cv2, "VideoCapture", Cap)
+    stats = extract_frames(vid, tmp_path / "images", ExtractSettings(every_seconds=0.5, dedupe_threshold=0))
+    assert stats.saved > 0
+    assert video_info(vid)["frames"] == 0
