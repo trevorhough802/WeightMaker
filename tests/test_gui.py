@@ -153,3 +153,69 @@ def test_shortcut_key_strip(app, tmp_path):
     win.set_shortcut_key_visible(True)
     assert not any(s.isHidden() for s in strips)
     win.close()
+
+
+class _FakeProc:
+    """Stands in for the training QProcess: hands out output in arbitrary chunks."""
+
+    def __init__(self):
+        self.chunks: list[bytes] = []
+
+    def readAllStandardOutput(self):
+        return self.chunks.pop(0) if self.chunks else b""
+
+
+def test_train_log_reassembles_split_lines(app, monkeypatch):
+    from PySide6.QtCore import QProcess
+    from PySide6.QtWidgets import QMessageBox
+
+    from weightmaker.gui.train_tab import TrainTab
+
+    shown = []
+    monkeypatch.setattr(QMessageBox, "information", lambda *a: shown.append(("info", a[2])))
+    monkeypatch.setattr(QMessageBox, "critical", lambda *a: shown.append(("critical", a[2])))
+    tab = TrainTab()
+    tab.proc = _FakeProc()
+    event = b'@@exported {"path": "C:/runs/train/weights/best.onnx", "size_mb": 9.5}\n'
+    text = "Ultralytics 8.4 \u2713 caf\u00e9\r\n".encode("utf-8")
+    stream = text + event
+    # split mid-event and in the middle of a two-byte UTF-8 character
+    cut1, cut2 = text.index("\u00e9".encode()) + 1, len(text) + 20
+    tab.proc.chunks = [stream[:cut1], stream[cut1:cut2], stream[cut2:]]
+    for _ in range(3):
+        tab._read()
+    assert tab.last_onnx == "C:/runs/train/weights/best.onnx"
+    assert "caf\u00e9" in tab.log.toPlainText()
+    tab._finished(0, QProcess.ExitStatus.NormalExit)
+    assert shown[-1][0] == "info" and "best.onnx" in shown[-1][1]
+
+    # a crash without an @@error event is reported, not silently ignored
+    tab._out_buf, tab._last_error = b"", ""
+    tab.proc.chunks = [b"Traceback (most recent call last):\n  boom"]
+    tab._finished(1, QProcess.ExitStatus.NormalExit)
+    assert shown[-1][0] == "critical" and "code 1" in shown[-1][1]
+    assert "boom" in tab.log.toPlainText()  # unterminated last line is flushed
+
+    # pressing Stop is not an error
+    n = len(shown)
+    tab._stopped = True
+    tab._finished(1, QProcess.ExitStatus.CrashExit)
+    assert len(shown) == n and tab.status.text() == "Stopped."
+
+
+def test_failed_download_offers_ytdlp_update(app, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from weightmaker.gui.video_tab import VideoTab
+
+    asked, warned = [], []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a: asked.append(a[2]) or QMessageBox.StandardButton.No)
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: warned.append(a[2]))
+    tab = VideoTab()
+    tab._download_failed = True
+    tab._on_failed("ERROR: [youtube] abc: Requested format is not available\n\nTraceback ...")
+    assert len(asked) == 1 and "yt-dlp" in asked[0] and "Requested format" in asked[0]
+    assert not warned  # declining downloads nothing
+    tab._download_failed = False
+    tab._on_failed("Could not open video\n\nTraceback ...")
+    assert len(asked) == 1 and warned == ["Could not open video"]

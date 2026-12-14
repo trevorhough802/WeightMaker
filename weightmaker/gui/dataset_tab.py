@@ -147,8 +147,13 @@ class DatasetTab(QWidget):
         lines = [f"Dataset written to {self.project.dataset_dir}",
                  f"data.yaml: {r.data_yaml}",
                  f"Train images: {r.train}   Val images: {r.val}   Background (empty) images: {r.background}",
-                 f"Frames skipped because they are not labeled yet: {r.skipped_unlabeled}",
-                 "", "Instances per class:"]
+                 f"Frames skipped because they are not labeled yet: {r.skipped_unlabeled}"]
+        if r.clamped_lines:
+            lines.append(f"Labels slightly outside the image, clamped to the edge: {r.clamped_lines}")
+        if r.dropped_lines:
+            lines.append(f"Broken labels left out (unknown class or wrong format): {r.dropped_lines}"
+                         + (f"  in {', '.join(r.problem_files)}" if r.problem_files else ""))
+        lines += ["", "Instances per class:"]
         for i, name in enumerate(self.project.classes):
             n = r.instances.get(i, 0)
             lines.append(f"  {i}: {name:<24} {n}" + ("   ← no examples yet" if n == 0 else ""))
