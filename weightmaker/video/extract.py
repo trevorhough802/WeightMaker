@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -235,6 +236,17 @@ def _ffmpeg_frames(ffmpeg: str, video: Path, fps: float, width: int, height: int
     cmd += ["-i", str(video), "-map", "0:v:0", "-an", "-sn", "-vf", vf, "-fps_mode", "passthrough",
             "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
+    # Drain stderr on a side thread. Windows pipe buffers are only a few KB, so
+    # a damaged stream that makes ffmpeg log many decode errors would otherwise
+    # block ffmpeg on stderr while we block on stdout: a silent hang.
+    err_tail: deque[bytes] = deque(maxlen=64)
+
+    def drain() -> None:
+        for line in iter(proc.stderr.readline, b""):
+            err_tail.append(line)
+
+    drainer = threading.Thread(target=drain, name="ffmpeg-stderr", daemon=True)
+    drainer.start()
     size = width * height * 3
     idx = start
     try:
@@ -252,8 +264,10 @@ def _ffmpeg_frames(ffmpeg: str, video: Path, fps: float, width: int, height: int
             proc.kill()
         except OSError:
             pass
-        err = proc.stderr.read().decode(errors="replace").strip()
         proc.wait()
+        drainer.join(timeout=5)
+        proc.stderr.close()
+        err = b"".join(err_tail).decode(errors="replace").strip()
     if idx == start and err:
         raise IOError(f"ffmpeg could not decode {video.name}: {err[-500:]}")
 
