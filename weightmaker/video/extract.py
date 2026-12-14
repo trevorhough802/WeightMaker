@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -77,6 +78,25 @@ def sharpness(img: np.ndarray) -> float:
 
 def _prefix(video: Path) -> str:
     return re.sub(r"[^A-Za-z0-9_-]+", "_", video.stem)[:40].strip("_") or "frame"
+
+
+def _sane_fps(fps: float | None) -> float:
+    """OpenCV reports 0, NaN or nonsense (e.g. 1000 for some WebM files) when a
+    container has no usable frame rate. Fall back to 30 fps in that case."""
+    try:
+        fps = float(fps or 0)
+    except (TypeError, ValueError):
+        return 30.0
+    return fps if 0 < fps <= 1000 and fps == fps else 30.0
+
+
+def _sane_count(n: float | None) -> int:
+    """Frame count from OpenCV; negative/NaN (unknown length) becomes 0."""
+    try:
+        n = float(n or 0)
+    except (TypeError, ValueError):
+        return 0
+    return int(n) if n == n and n > 0 else 0
 
 
 FFMPEG_PACKAGE = "imageio-ffmpeg"
@@ -148,8 +168,8 @@ def video_info(video: Path) -> dict:
     if not cap.isOpened():
         raise IOError(f"Cannot open video: {video}")
     info = {
-        "fps": cap.get(cv2.CAP_PROP_FPS) or 30.0,
-        "frames": int(cap.get(cv2.CAP_PROP_FRAME_COUNT)),
+        "fps": _sane_fps(cap.get(cv2.CAP_PROP_FPS)),
+        "frames": _sane_count(cap.get(cv2.CAP_PROP_FRAME_COUNT)),
         "width": int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
         "height": int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
     }
@@ -196,6 +216,17 @@ def _ffmpeg_frames(ffmpeg: str, video: Path, fps: float, width: int, height: int
     cmd += ["-i", str(video), "-map", "0:v:0", "-an", "-sn", "-vf", vf, "-fps_mode", "passthrough",
             "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
+    # Drain stderr on a side thread. Windows pipe buffers are only a few KB, so
+    # a damaged stream that makes ffmpeg log many decode errors would otherwise
+    # block ffmpeg on stderr while we block on stdout: a silent hang.
+    err_tail: deque[bytes] = deque(maxlen=64)
+
+    def drain() -> None:
+        for line in iter(proc.stderr.readline, b""):
+            err_tail.append(line)
+
+    drainer = threading.Thread(target=drain, name="ffmpeg-stderr", daemon=True)
+    drainer.start()
     size = width * height * 3
     idx = start
     try:
@@ -213,8 +244,10 @@ def _ffmpeg_frames(ffmpeg: str, video: Path, fps: float, width: int, height: int
             proc.kill()
         except OSError:
             pass
-        err = proc.stderr.read().decode(errors="replace").strip()
         proc.wait()
+        drainer.join(timeout=5)
+        proc.stderr.close()
+        err = b"".join(err_tail).decode(errors="replace").strip()
     if idx == start and err:
         raise IOError(f"ffmpeg could not decode {video.name}: {err[-500:]}")
 
@@ -230,8 +263,8 @@ def extract_frames(
     use_opencv = opencv_can_decode(video)
     if use_opencv:
         cap = cv2.VideoCapture(str(video))
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+        fps = _sane_fps(cap.get(cv2.CAP_PROP_FPS))
+        total = _sane_count(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         cap.release()
     else:
         ffmpeg = find_ffmpeg()

@@ -122,8 +122,11 @@ def download_video(
 
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
-        if info.get("_type") == "playlist" and info.get("entries"):
-            info = next(e for e in info["entries"] if e)
+        if info.get("_type") == "playlist":
+            info = next((e for e in info.get("entries") or [] if e), None)
+            if info is None:
+                raise RuntimeError("The link is a playlist with no downloadable videos "
+                                   "(they may be private, deleted or region-locked).")
         req = (info.get("requested_downloads") or [{}])[0]
         path = Path(req.get("filepath") or ydl.prepare_filename(info))
 
