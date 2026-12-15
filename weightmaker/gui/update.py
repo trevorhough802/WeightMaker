@@ -154,13 +154,14 @@ class UpdateManager(QObject):
 
     def _busy_reason(self) -> str:
         """Something that a restart would interrupt, e.g. a training run."""
-        from PySide6.QtCore import QProcess
+        from weightmaker.gui import jobs
 
-        for tab in getattr(self.win, "extra_tabs", []):
-            proc = getattr(tab, "proc", None)
-            if isinstance(proc, QProcess) and proc.state() != QProcess.ProcessState.NotRunning:
-                return "A training or export job is running."
-        return ""
+        tabs = self.win.job_tabs() if hasattr(self.win, "job_tabs") else getattr(self.win, "extra_tabs", [])
+        running = jobs.running_jobs(tabs)
+        if not running:
+            return ""
+        what = ", ".join(running)
+        return f"{what[0].upper()}{what[1:]} {'is' if len(running) == 1 else 'are'} running."
 
     def _ask_restart(self) -> None:
         busy = self._busy_reason()
@@ -181,7 +182,10 @@ class UpdateManager(QObject):
             self.win.statusBar().showMessage("Update downloaded; it installs when you close WeightMaker.")
 
     def _restart_now(self) -> None:
-        if not self.win.close():  # a tab may refuse to close
+        # The restart prompt already said what is running, so don't ask again on close.
+        self.win._close_confirmed = bool(self._busy_reason())
+        if not self.win.close():  # a job may not stop in time; the window then stays open
+            self.win._close_confirmed = False
             return
         self._launch(restart=True)
         QApplication.instance().quit()

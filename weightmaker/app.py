@@ -308,6 +308,7 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1100, 700)
         self.settings = QSettings("WeightMaker", "WeightMaker")
         self.project: Project | None = None
+        self._close_confirmed = False  # set when the user already agreed to stop running jobs
 
         self.video_tab = VideoTab()
         self.annotate_tab = AnnotateTab()
@@ -658,7 +659,36 @@ class MainWindow(QMainWindow):
         if self.toast.isVisible():
             self.toast.reposition()
 
+    def job_tabs(self) -> list[QWidget]:
+        """Every page that can run a background job (see gui/jobs.py)."""
+        return [self.video_tab, self.annotate_tab, self.dataset_tab, *self.extra_tabs]
+
     def closeEvent(self, ev) -> None:  # noqa: N802 (Qt API)
+        from weightmaker.gui import jobs
+
+        running = jobs.running_jobs(self.job_tabs())
+        if running and not self._close_confirmed:
+            names = "\n".join(f"\u2022 {n[0].upper()}{n[1:]}" for n in running)
+            answer = QMessageBox.question(
+                self, "Stop and quit?",
+                f"These are still running:\n{names}\n\nQuit WeightMaker and stop them? "
+                "A stopped training run can be continued later with 'Resume a run\u2026'.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if answer != QMessageBox.StandardButton.Yes:
+                ev.ignore()
+                return
+        self._close_confirmed = False
+        if running:
+            self.statusBar().showMessage("Stopping background jobs\u2026")
+            QApplication.processEvents()
+            left = jobs.stop_jobs(self.job_tabs())
+            if left:
+                # Destroying a running thread would crash the app, so stay open.
+                ev.ignore()
+                self.statusBar().showMessage(
+                    f"Still waiting for {', '.join(left)} to stop. Try closing again in a moment.", 15000)
+                return
         self.annotate_tab.save_current()
         super().closeEvent(ev)
 
