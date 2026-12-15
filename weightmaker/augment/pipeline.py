@@ -53,12 +53,15 @@ class AugmentConfig:
 
     @classmethod
     def from_json(cls, text: str) -> "AugmentConfig":
+        from weightmaker.train.config import known_fields
+
         d = json.loads(text)
         ops = _default_ops()
-        for k, v in d.pop("ops", {}).items():
-            if k in ops:
-                ops[k] = OpSetting(**v)
-        return cls(ops=ops, **d)
+        for k, v in (d.pop("ops", None) or {}).items():
+            if k in ops and isinstance(v, dict):
+                # Keep this op's defaults for any value the file doesn't have.
+                ops[k] = OpSetting(**{**asdict(ops[k]), **known_fields(OpSetting, v)})
+        return cls(ops=ops, **known_fields(cls, d))
 
 
 def _workers() -> int:

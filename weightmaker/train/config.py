@@ -2,7 +2,15 @@
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
+
+
+def known_fields(cls, d: dict) -> dict:
+    """Keep only the keys ``cls`` accepts, so a settings file written by a newer
+    or older WeightMaker (extra or renamed fields) still loads instead of
+    raising TypeError. Missing keys fall back to the dataclass defaults."""
+    names = {f.name for f in fields(cls)}
+    return {k: v for k, v in (d or {}).items() if k in names}
 
 
 @dataclass
@@ -16,6 +24,10 @@ class ExportConfig:
     # "end2end": YOLO26 NMS-free (1, 1000, 6) rows of x1 y1 x2 y2 score class (pose: +K*3, seg: +32 mask coeffs)
     # "nms": NMS baked into the graph
     output: str = "raw"
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "ExportConfig":
+        return cls(**known_fields(cls, d))
 
 
 @dataclass
@@ -59,8 +71,8 @@ class TrainConfig:
     @classmethod
     def from_json(cls, text: str) -> "TrainConfig":
         d = json.loads(text)
-        exp = ExportConfig(**d.pop("export", {}))
-        return cls(export=exp, **d)
+        exp = ExportConfig.from_dict(d.pop("export", None) or {})
+        return cls(export=exp, **known_fields(cls, d))
 
     def ultralytics_args(self) -> dict:
         args = dict(
