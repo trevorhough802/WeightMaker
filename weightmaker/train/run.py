@@ -61,7 +61,7 @@ def describe_onnx(path: Path) -> dict:
 
 
 def main(cfg_path: str) -> int:
-    cfg = TrainConfig.from_json(Path(cfg_path).read_text())
+    cfg = TrainConfig.from_json(Path(cfg_path).read_text(encoding="utf-8"))
     from ultralytics import YOLO
 
     if cfg.resume_from:
@@ -115,7 +115,7 @@ if __name__ == "__main__":
         sys.exit(2)
     if sys.argv[1] == "--export":
         # python -m weightmaker.train.run --export <weights.pt> <export.json> <imgsz>
-        exp = ExportConfig(**json.loads(Path(sys.argv[3]).read_text()))
+        exp = ExportConfig(**json.loads(Path(sys.argv[3]).read_text(encoding="utf-8")))
         p = export_onnx(sys.argv[2], int(sys.argv[4]), exp, "0" if exp.half else "cpu")
         emit("exported", **describe_onnx(p))
         sys.exit(0)
