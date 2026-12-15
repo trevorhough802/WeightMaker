@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import shutil
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -20,6 +19,7 @@ import cv2
 import numpy as np
 import yaml
 
+from ..annotate.dataset import remove_tree
 from .labels import DatasetInfo, Instance, label_path_for, load_dataset, read_labels, write_labels
 from .ops import OPS, ORDER, OpContext
 
@@ -113,21 +113,48 @@ def aug_yaml(info: DatasetInfo) -> Path:
     return aug_root(info) / "data.yaml"
 
 
+def _read_manifest(root: Path) -> dict | None:
+    """The augmented folder's source.json, or None if it is missing or damaged
+    (for example cut short by a crash or power loss while it was written)."""
+    try:
+        m = json.loads((root / "source.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return m if isinstance(m, dict) else None
+
+
 def base_dataset(path: str | Path) -> DatasetInfo:
-    """Load a dataset; if given an augmented data.yaml, return its source dataset."""
+    """Load a dataset; if given an augmented data.yaml, return its source dataset.
+
+    The augmented folder remembers its source by absolute path. If that path is
+    gone (the project folder was moved or renamed) or the record is damaged, the
+    sibling dataset folder (``dataset`` for ``dataset_aug``) is used instead.
+    """
     info = load_dataset(path)
-    src = info.yaml_path.parent / "source.json"
-    if src.exists():
-        return load_dataset(json.loads(src.read_text(encoding="utf-8"))["data_yaml"])
-    return info
+    root = info.yaml_path.parent
+    if not (root / "source.json").exists():
+        return info
+    m = _read_manifest(root)
+    saved = Path(str(m.get("data_yaml", ""))) if m else None
+    if saved and saved.is_file():
+        return load_dataset(saved)
+    if root.name.endswith("_aug"):
+        sibling = root.parent / root.name[: -len("_aug")] / "data.yaml"
+        if sibling.is_file():
+            return load_dataset(sibling)
+    raise ValueError(
+        f"{info.yaml_path} holds augmented copies, but the dataset they were made from "
+        f"({saved or 'unknown'}) can't be found. Pick the original dataset's data.yaml instead.")
 
 
 def stale_reason(info: DatasetInfo) -> str:
     """Why the augmented copies no longer match the dataset, or '' if they do."""
-    man = aug_root(info) / "source.json"
-    if not man.exists():
+    root = aug_root(info)
+    if not (root / "source.json").exists():
         return ""
-    m = json.loads(man.read_text(encoding="utf-8"))
+    m = _read_manifest(root)
+    if m is None:
+        return "The record of how the augmented copies were made is damaged. Create the copies again."
     train = {str(p.resolve()) for p in info.train_images}
     val_names = {p.name for p in info.val_images}
     used = set(m.get("sources", []))
@@ -160,8 +187,11 @@ def _write_aug_yaml(info: DatasetInfo, root: Path) -> Path:
 
 
 def _write_manifest(info: DatasetInfo, root: Path, used: list[str]) -> None:
-    (root / "source.json").write_text(json.dumps(
+    # Write then rename, so a crash mid-write never leaves a half-written record.
+    tmp = root / "source.json.tmp"
+    tmp.write_text(json.dumps(
         {"data_yaml": str(info.yaml_path.resolve()), "sources": used}, indent=2), encoding="utf-8")
+    os.replace(tmp, root / "source.json")
 
 
 def augment_dataset(dataset: str | Path | DatasetInfo, cfg: AugmentConfig,
@@ -250,7 +280,7 @@ def remove_augmented(dataset: str | Path | DatasetInfo) -> int:
     if not (root / "source.json").exists():
         return 0  # never delete a folder we didn't create
     n = len(list((root / "images" / "train").glob(AUG_PREFIX + "*")))
-    shutil.rmtree(root)
+    remove_tree(root)
     return n
 
 

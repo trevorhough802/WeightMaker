@@ -141,3 +141,30 @@ def test_fast_ops_match_reference_maths(key):
         assert out.astype(float).mean() > img.astype(float).mean()  # haze brightens
     if key in ("night", "shadow"):
         assert out.astype(float).mean() < img.astype(float).mean()
+
+
+def test_augmented_record_damaged_or_moved(dataset_factory, tmp_path):
+    import json
+    import shutil
+    from weightmaker.augment.pipeline import aug_root, aug_yaml, base_dataset, stale_reason
+    root = dataset_factory("detect")
+    augment_dataset(root, AugmentConfig(copies_per_image=1, seed=1))
+    base = load_dataset(root)
+    man = aug_root(base) / "source.json"
+    assert not (aug_root(base) / "source.json.tmp").exists()
+    # Project folder moved: the saved absolute path no longer exists, so the sibling is used.
+    m = json.loads(man.read_text(encoding="utf-8"))
+    m["data_yaml"] = str(tmp_path / "gone" / "data.yaml")
+    man.write_text(json.dumps(m), encoding="utf-8")
+    assert base_dataset(aug_yaml(base)).yaml_path.resolve() == base.yaml_path.resolve()
+    # Record cut short by a crash: no exception, a clear "make them again" message instead.
+    man.write_text('{"data_yaml": "', encoding="utf-8")
+    assert base_dataset(aug_yaml(base)).yaml_path.resolve() == base.yaml_path.resolve()
+    assert "damaged" in stale_reason(base)
+    # No sibling to fall back to: a readable error, not a KeyError/JSONDecodeError.
+    lone = tmp_path / "lone"
+    shutil.copytree(aug_root(base), lone)
+    with pytest.raises(ValueError, match="original dataset"):
+        base_dataset(lone / "data.yaml")
+    assert remove_augmented(root) > 0
+    assert not aug_root(base).exists()

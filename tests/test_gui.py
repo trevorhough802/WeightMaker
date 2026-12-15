@@ -273,3 +273,26 @@ def test_unreadable_frame_does_not_receive_previous_shapes(app, tmp_path):
     assert not p.label_path(bad).exists()
     assert tab.index == 2
     assert p.label_path(p.images()[0]).read_text().startswith("0 ")
+
+
+def test_remove_augmented_copies_reports_locked_files(app, dataset_factory, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from weightmaker.augment.pipeline import AugmentConfig, aug_root, augment_dataset
+    from weightmaker.gui import augment_tab
+
+    root = dataset_factory("detect")
+    augment_dataset(root, AugmentConfig(copies_per_image=1, seed=1))
+    tab = augment_tab.AugmentTab()
+    tab.load(str(root / "data.yaml"))
+    warned, info = [], []
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a: warned.append(a[2]))
+    monkeypatch.setattr(QMessageBox, "information", lambda *a: info.append(a[2]))
+
+    def locked(_info):
+        raise OSError("Could not remove the folder x: y is in use or protected.")
+
+    monkeypatch.setattr(augment_tab, "remove_augmented", locked)
+    tab.remove()  # must not raise out of the Qt slot
+    assert warned and "in use" in warned[0] and not info
+    assert aug_root(tab.info).exists()
