@@ -251,3 +251,41 @@ def test_build_dataset_small_project_keeps_train(tmp_path):
     r = build_dataset(p, BuildSettings(val_ratio=0.2, block_size=10))
     assert r.train == 4 and r.val == 4
     assert len(list((p.dataset_dir / "images" / "train").iterdir())) == 4
+
+
+def test_save_labels_is_atomic_and_leaves_no_temp_files(tmp_path, monkeypatch):
+    from weightmaker.annotate import labels as labels_mod
+
+    path = tmp_path / "labels" / "f.txt"
+    save_labels(path, [Annotation(0, "box", box=[10, 10, 50, 50])], "detect", 100, 100)
+    before = path.read_text(encoding="utf-8")
+    assert before.startswith("0 ")
+
+    # A failure while writing the new content must keep the old file intact.
+    def boom(*a, **k):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(labels_mod.os, "fsync", boom)
+    with pytest.raises(OSError):
+        save_labels(path, [Annotation(1, "box", box=[0, 0, 20, 20])], "detect", 100, 100)
+    assert path.read_text(encoding="utf-8") == before
+    assert [p.name for p in path.parent.iterdir()] == ["f.txt"]
+
+
+def test_save_labels_retries_briefly_when_file_is_locked(tmp_path, monkeypatch):
+    from weightmaker.annotate import labels as labels_mod
+
+    real_replace, calls = labels_mod.os.replace, []
+
+    def flaky(src, dst):
+        calls.append(1)
+        if len(calls) < 3:
+            raise PermissionError(13, "file in use")  # e.g. antivirus scanning it
+        real_replace(src, dst)
+
+    monkeypatch.setattr(labels_mod.os, "replace", flaky)
+    monkeypatch.setattr(labels_mod.time, "sleep", lambda s: None)
+    path = tmp_path / "f.txt"
+    save_labels(path, [Annotation(0, "box", box=[10, 10, 50, 50])], "detect", 100, 100)
+    assert len(calls) == 3 and path.read_text(encoding="utf-8").startswith("0 ")
+    assert [p.name for p in tmp_path.iterdir()] == ["f.txt"]

@@ -14,6 +14,8 @@ its bounding box, a box saved for segmentation becomes a 4-point polygon.
 from __future__ import annotations
 
 import copy
+import os
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -118,7 +120,35 @@ def load_labels(path: Path, task: str, w: int, h: int, num_kpts: int = 0) -> lis
     return out
 
 
+def write_text_atomic(path: Path, text: str) -> None:
+    """Write ``text`` so that ``path`` always holds either the old or the new
+    content, never half a file (crash, power cut or a full disk mid-write).
+
+    On Windows, antivirus or cloud-sync tools sometimes hold a file open for a
+    moment, which makes the final rename fail with PermissionError, so it is
+    retried briefly before giving up."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(10):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+
+
 def save_labels(path: Path, anns: list[Annotation], task: str, w: int, h: int, num_kpts: int = 0) -> None:
     lines = [ln for a in anns if (ln := to_yolo_line(a, task, w, h, num_kpts))]
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    write_text_atomic(path, "\n".join(lines) + ("\n" if lines else ""))

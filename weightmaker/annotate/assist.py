@@ -64,8 +64,23 @@ def ensure_model(name_or_path: str, parent=None) -> Path | None:
         return None
     from ultralytics.utils.downloads import attempt_download_asset
 
-    attempt_download_asset(local)
-    return local if local.is_file() else None
+    try:
+        attempt_download_asset(local)
+        error = "" if local.is_file() else "The download finished without creating the file."
+    except Exception as exc:  # noqa: BLE001  (no internet, GitHub rate limit, proxy, full disk...)
+        error = str(exc) or type(exc).__name__
+    if error:
+        # Don't leave a half-downloaded file behind: it would be found and
+        # loaded next time, failing with a confusing "corrupt weights" error.
+        try:
+            local.unlink()
+        except OSError:
+            pass
+        QMessageBox.warning(parent, "Download model",
+                            f"Could not download '{p.name}':\n{error[-500:]}\n\n"
+                            "Check the internet connection and try again.")
+        return None
+    return local
 
 
 def device() -> str | int:

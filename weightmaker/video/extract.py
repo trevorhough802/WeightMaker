@@ -20,6 +20,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
@@ -48,6 +49,7 @@ class ExtractStats:
     saved: int = 0
     skipped_duplicate: int = 0
     skipped_blurry: int = 0
+    skipped_existing: int = 0  # already in the folder (kept as-is so their labels stay valid)
     frames_read: int = 0
 
 
@@ -77,6 +79,24 @@ def sharpness(img: np.ndarray) -> float:
 
 def _prefix(video: Path) -> str:
     return re.sub(r"[^A-Za-z0-9_-]+", "_", video.stem)[:40].strip("_") or "frame"
+
+
+def _sane_fps(fps: float) -> float:
+    """OpenCV reports 0, NaN or absurd rates (e.g. 1000) for some WebM/VFR files."""
+    try:
+        fps = float(fps)
+    except (TypeError, ValueError):
+        return 30.0
+    return fps if 0.5 <= fps <= 480 else 30.0
+
+
+def _sane_count(n: float) -> int:
+    """OpenCV reports a negative or huge frame count for some WebM files; 0 means unknown."""
+    try:
+        n = int(n)
+    except (TypeError, ValueError, OverflowError):
+        return 0
+    return n if 0 < n < 10**9 else 0
 
 
 FFMPEG_PACKAGE = "imageio-ffmpeg"
@@ -121,7 +141,8 @@ def _ffmpeg_probe(ffmpeg: str, video: Path) -> dict:
     m = re.search(r"Duration: (\d+):(\d+):(\d+(?:\.\d+)?)", out)
     if m:
         info["duration"] = int(m[1]) * 3600 + int(m[2]) * 60 + float(m[3])
-    for line in out.splitlines():
+    lines = out.splitlines()
+    for i, line in enumerate(lines):
         if "Video:" not in line:
             continue
         m = re.search(r"Video: (\w+)", line)
@@ -132,9 +153,28 @@ def _ffmpeg_probe(ffmpeg: str, video: Path) -> dict:
         m = re.search(r"([\d.]+) fps", line) or re.search(r"([\d.]+) tbr", line)
         if m:
             info["fps"] = float(m[1]) or 30.0
+        # Phone videos are often stored landscape with a rotation tag. ffmpeg
+        # auto-rotates while decoding, so the frames it pipes out are HxW, not
+        # the coded WxH printed above. Reading them with the coded size would
+        # silently scramble every frame (the byte count is the same).
+        if _stream_rotation(lines[i + 1:]) % 180 == 90:
+            info["width"], info["height"] = info["height"], info["width"]
         break
     info["frames"] = int(round(info["duration"] * info["fps"]))
     return info
+
+
+def _stream_rotation(lines: list[str]) -> int:
+    """Rotation in degrees from the lines that follow a stream's ``Video:`` line
+    in ffmpeg's banner: ``displaymatrix: rotation of -90.00 degrees`` (ffmpeg 5+)
+    or ``rotate : 90`` (older builds). 0 when the stream has no rotation tag."""
+    for line in lines:
+        if re.match(r"\s*(Stream #|Input #|Output #|At least one)", line):
+            break
+        m = re.search(r"rotation of (-?[\d.]+) degrees", line) or re.search(r"^\s*rotate\s*:\s*(-?[\d.]+)", line)
+        if m:
+            return int(round(float(m[1]))) % 360
+    return 0
 
 
 def video_info(video: Path) -> dict:
@@ -148,8 +188,8 @@ def video_info(video: Path) -> dict:
     if not cap.isOpened():
         raise IOError(f"Cannot open video: {video}")
     info = {
-        "fps": cap.get(cv2.CAP_PROP_FPS) or 30.0,
-        "frames": int(cap.get(cv2.CAP_PROP_FRAME_COUNT)),
+        "fps": _sane_fps(cap.get(cv2.CAP_PROP_FPS)),
+        "frames": _sane_count(cap.get(cv2.CAP_PROP_FRAME_COUNT)),
         "width": int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
         "height": int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)),
     }
@@ -196,6 +236,17 @@ def _ffmpeg_frames(ffmpeg: str, video: Path, fps: float, width: int, height: int
     cmd += ["-i", str(video), "-map", "0:v:0", "-an", "-sn", "-vf", vf, "-fps_mode", "passthrough",
             "-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=_NO_WINDOW)
+    # Drain stderr on a side thread. Windows pipe buffers are only a few KB, so
+    # a damaged stream that makes ffmpeg log many decode errors would otherwise
+    # block ffmpeg on stderr while we block on stdout: a silent hang.
+    err_tail: deque[bytes] = deque(maxlen=64)
+
+    def drain() -> None:
+        for line in iter(proc.stderr.readline, b""):
+            err_tail.append(line)
+
+    drainer = threading.Thread(target=drain, name="ffmpeg-stderr", daemon=True)
+    drainer.start()
     size = width * height * 3
     idx = start
     try:
@@ -213,8 +264,10 @@ def _ffmpeg_frames(ffmpeg: str, video: Path, fps: float, width: int, height: int
             proc.kill()
         except OSError:
             pass
-        err = proc.stderr.read().decode(errors="replace").strip()
         proc.wait()
+        drainer.join(timeout=5)
+        proc.stderr.close()
+        err = b"".join(err_tail).decode(errors="replace").strip()
     if idx == start and err:
         raise IOError(f"ffmpeg could not decode {video.name}: {err[-500:]}")
 
@@ -230,8 +283,8 @@ def extract_frames(
     use_opencv = opencv_can_decode(video)
     if use_opencv:
         cap = cv2.VideoCapture(str(video))
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or 0
+        fps = _sane_fps(cap.get(cv2.CAP_PROP_FPS))
+        total = _sane_count(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         cap.release()
     else:
         ffmpeg = find_ffmpeg()
@@ -289,7 +342,13 @@ def extract_frames(
                     continue
                 last_thumb = t
 
-            pending.append(pool.submit(save, frame, out_dir / f"{prefix}_{cur:07d}{ext}"))
+            path = out_dir / f"{prefix}_{cur:07d}{ext}"
+            if path.exists():
+                # Re-extracting into an existing project: never overwrite a frame,
+                # since it may already have labels drawn on it.
+                stats.skipped_existing += 1
+                continue
+            pending.append(pool.submit(save, frame, path))
             while len(pending) > workers * 2:
                 pending.popleft().result()
             stats.saved += 1
