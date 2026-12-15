@@ -289,3 +289,15 @@ def test_save_labels_retries_briefly_when_file_is_locked(tmp_path, monkeypatch):
     save_labels(path, [Annotation(0, "box", box=[10, 10, 50, 50])], "detect", 100, 100)
     assert len(calls) == 3 and path.read_text(encoding="utf-8").startswith("0 ")
     assert [p.name for p in tmp_path.iterdir()] == ["f.txt"]
+
+
+def test_build_dataset_skips_images_sharing_a_label_file(tmp_path):
+    # frame.jpg and frame.PNG would both read labels/all/frame.txt
+    p = Project.create(tmp_path, "dupes", task="detect", classes=["car"])
+    for name in ("a.jpg", "b.jpg", "b.png", "c.jpg"):
+        cv2.imwrite(str(p.images_dir / name), np.zeros((10, 10, 3), np.uint8))
+        p.label_path(p.images_dir / name).write_text("0 0.5 0.5 0.2 0.2\n")
+    r = build_dataset(p, BuildSettings(val_ratio=0.0))
+    assert r.duplicate_images == ["b.png"]
+    assert r.train == 3
+    assert sorted(f.name for f in (p.dataset_dir / "images" / "train").iterdir()) == ["a.jpg", "b.jpg", "c.jpg"]

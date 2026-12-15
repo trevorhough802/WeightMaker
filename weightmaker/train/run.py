@@ -161,7 +161,7 @@ if __name__ == "__main__":
             if len(sys.argv) < 5:
                 print("usage: python -m weightmaker.train.run --export <weights.pt> <export.json> <imgsz>")
                 sys.exit(2)
-            exp = ExportConfig(**json.loads(Path(sys.argv[3]).read_text(encoding="utf-8")))
+            exp = ExportConfig.from_dict(json.loads(Path(sys.argv[3]).read_text(encoding="utf-8")))
             p = export_onnx(sys.argv[2], int(sys.argv[4]), exp, "0" if exp.half else "cpu")
             emit("exported", **describe_onnx(p))
             sys.exit(0)

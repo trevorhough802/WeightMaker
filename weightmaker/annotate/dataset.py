@@ -42,6 +42,9 @@ class BuildReport:
     # Lines whose coordinates were slightly outside 0..1 and were clamped.
     clamped_lines: int = 0
     problem_files: list[str] = field(default_factory=list)  # first few, for the report
+    # Images that share a file name stem with an earlier image (frame_1.jpg and
+    # frame_1.png): both would read the same label file, so only the first is used.
+    duplicate_images: list[str] = field(default_factory=list)
 
 
 def clean_label_line(line: str, task: str, nc: int, num_kpts: int = 0) -> tuple[str | None, bool]:
@@ -164,7 +167,14 @@ def build_dataset(project: Project, settings: BuildSettings) -> BuildReport:
     nc = len(project.classes)
     nk = len(project.keypoints.names) if project.task == "pose" else 0
     sizes = project.label_sizes()  # one directory scan instead of a stat per frame
+    seen_stems: set[str] = set()
     for img in project.images():
+        # Label files are matched by stem, and Windows file names are case-insensitive.
+        key = img.stem.casefold()
+        if key in seen_stems:
+            report.duplicate_images.append(img.name)
+            continue
+        seen_stems.add(key)
         lbl = project.label_path(img)
         if img.stem not in sizes:
             report.skipped_unlabeled += 1

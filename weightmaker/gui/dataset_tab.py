@@ -153,6 +153,10 @@ class DatasetTab(QWidget):
         if r.dropped_lines:
             lines.append(f"Broken labels left out (unknown class or wrong format): {r.dropped_lines}"
                          + (f"  in {', '.join(r.problem_files)}" if r.problem_files else ""))
+        if r.duplicate_images:
+            shown = ", ".join(r.duplicate_images[:10]) + (" ..." if len(r.duplicate_images) > 10 else "")
+            lines.append(f"Images left out because another image has the same name with a different "
+                         f"extension (they would share one label file): {len(r.duplicate_images)}  {shown}")
         lines += ["", "Instances per class:"]
         for i, name in enumerate(self.project.classes):
             n = r.instances.get(i, 0)
