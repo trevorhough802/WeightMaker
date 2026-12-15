@@ -288,10 +288,15 @@ class VideoTab(QWidget):
 
         def job(progress, is_cancelled):
             if use_url:
-                from weightmaker.video.download import download_video
+                from weightmaker.video.download import DownloadFailed, download_video
 
                 self._download_failed = True  # cleared once the download succeeds
-                res = download_video(url, project.source_dir, max_h, progress, is_cancelled)
+                try:
+                    res = download_video(url, project.source_dir, max_h, progress, is_cancelled)
+                except DownloadFailed as exc:
+                    # Private/removed video, no internet, full disk...: updating yt-dlp won't help.
+                    self._download_failed = exc.update_may_help
+                    raise
                 self._download_failed = False
                 codec = f", {res.vcodec.split('.')[0]}" if res.vcodec else ""
                 progress(0.0, f"Downloaded '{res.title}' ({res.width}x{res.height} @ {res.fps} fps{codec})")
