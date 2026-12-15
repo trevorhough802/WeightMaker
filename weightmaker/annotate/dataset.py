@@ -12,6 +12,7 @@ import math
 import os
 import random
 import shutil
+import stat
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -100,6 +101,32 @@ def _link_or_copy(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
+def _remove_tree(path: Path) -> None:
+    """shutil.rmtree that also removes read-only files (common on Windows after copying from
+    a USB drive or a synced folder) and explains locked files instead of a bare WinError."""
+    stuck: list[str] = []
+
+    def _retry_writable(func, p, exc):
+        try:
+            os.chmod(p, stat.S_IWRITE)
+            func(p)
+        except OSError:
+            stuck.append(str(p))
+            raise exc[1] if isinstance(exc, tuple) else exc
+
+    try:
+        try:
+            shutil.rmtree(path, onexc=_retry_writable)  # Python 3.12+
+        except TypeError:
+            shutil.rmtree(path, onerror=_retry_writable)
+    except OSError as exc:
+        where = stuck[0] if stuck else (exc.filename or path)
+        raise OSError(
+            f"Could not replace the old dataset folder {path}: {where} is in use or protected. "
+            "Stop any training run that uses this dataset and close File Explorer or image viewers "
+            "showing it, then build again.") from exc
+
+
 def _yaml_str(s: str) -> str:
     return json.dumps(s, ensure_ascii=False)
 
@@ -136,12 +163,17 @@ def build_dataset(project: Project, settings: BuildSettings) -> BuildReport:
     items: list[tuple[Path, str]] = []
     nc = len(project.classes)
     nk = len(project.keypoints.names) if project.task == "pose" else 0
+    sizes = project.label_sizes()  # one directory scan instead of a stat per frame
     for img in project.images():
         lbl = project.label_path(img)
-        if not lbl.exists():
+        if img.stem not in sizes:
             report.skipped_unlabeled += 1
             continue
-        text = lbl.read_text(encoding="utf-8", errors="replace").strip()
+        try:
+            text = lbl.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            report.skipped_unlabeled += 1
+            continue
         good: list[str] = []
         bad = False
         for line in text.splitlines():
@@ -159,6 +191,8 @@ def build_dataset(project: Project, settings: BuildSettings) -> BuildReport:
         if bad and len(report.problem_files) < 10:
             report.problem_files.append(lbl.name)
         if not good:
+            if bad:  # every line was broken: don't teach the model this frame has no objects
+                continue
             if not settings.include_background:
                 continue
             report.background += 1
@@ -189,7 +223,7 @@ def build_dataset(project: Project, settings: BuildSettings) -> BuildReport:
 
     out = project.dataset_dir
     if out.exists():
-        shutil.rmtree(out)
+        _remove_tree(out)
     for split in ("train", "val"):
         (out / "images" / split).mkdir(parents=True)
         (out / "labels" / split).mkdir(parents=True)

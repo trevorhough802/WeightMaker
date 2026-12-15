@@ -190,7 +190,11 @@ def remove_class_from_labels(labels_dir: Path, cls: int) -> int:
             parts = line.split()
             if not parts:
                 continue
-            c = int(float(parts[0]))
+            try:
+                c = int(float(parts[0]))
+            except ValueError:  # malformed line: leave it for the user to see, don't crash
+                out.append(line)
+                continue
             if c == cls:
                 removed += 1
                 continue

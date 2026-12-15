@@ -153,6 +153,38 @@ def test_label_sizes_scans_folder(tmp_path):
     assert set(sizes) == {"a", "b"} and sizes["a"] > 0 and sizes["b"] == 0
 
 
+def test_build_dataset_replaces_read_only_files(tmp_path):
+    import os
+    import stat
+    p = _project_with_frames(tmp_path, n=4)
+    build_dataset(p, BuildSettings())
+    f = next((p.dataset_dir / "labels" / "train").iterdir())
+    os.chmod(f, stat.S_IREAD)
+    r = build_dataset(p, BuildSettings())
+    assert r.data_yaml.exists()
+
+
+def test_remove_class_keeps_malformed_lines(tmp_path):
+    p = _project_with_frames(tmp_path, n=4)
+    lbl = p.label_path(p.images_dir / "f_0001.jpg")
+    lbl.write_text("0 0.5 0.5 0.1 0.1\nbad line\n1 0.5 0.5 0.1 0.1\n", encoding="utf-8")
+    assert remove_class_from_labels(p.labels_dir, 0) >= 1
+    assert lbl.read_text(encoding="utf-8") == "bad line\n0 0.5 0.5 0.1 0.1\n"
+
+
+def test_build_dataset_explains_locked_files(tmp_path, monkeypatch):
+    import os
+    p = _project_with_frames(tmp_path, n=4)
+    build_dataset(p, BuildSettings())
+
+    def locked(path, *a, **k):
+        raise PermissionError(13, "The process cannot access the file", str(path))
+
+    monkeypatch.setattr(os, "unlink", locked)
+    with pytest.raises(OSError, match="Stop any training run"):
+        build_dataset(p, BuildSettings())
+
+
 @pytest.mark.parametrize("line,task,expected", [
     ("1 0.5 0.5 0.2 0.2", "detect", ("1 0.5 0.5 0.2 0.2", False)),
     ("1.0 0.5 0.5 0.2 0.2", "detect", ("1 0.5 0.5 0.2 0.2", False)),
@@ -192,11 +224,11 @@ def test_build_dataset_drops_broken_labels(tmp_path):
     assert r.dropped_lines == 2 and r.clamped_lines == 1
     assert r.problem_files == ["f_0.txt", "f_2.txt"]
     assert r.instances[0] == 2 and 5 not in r.instances
-    assert r.background == 1  # f_2 had nothing usable left
+    assert r.background == 0  # f_2 had only a broken line: left out, not trained on as "no objects"
     out = p.dataset_dir / "labels" / "train"
     assert (out / "f_0.txt").read_text() == "0 0.5 0.5 0.2 0.2\n"
     assert (out / "f_1.txt").read_text() == "0 1.000000 0.5 0.2 0.2\n"
-    assert (out / "f_2.txt").read_text() == ""
+    assert not (out / "f_2.txt").exists()
     # the project's own label files are left untouched
     assert "5 0.5" in p.label_path(p.images_dir / "f_0.jpg").read_text()
 
