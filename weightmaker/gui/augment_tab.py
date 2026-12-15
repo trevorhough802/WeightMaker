@@ -318,7 +318,12 @@ class AugmentTab(QWidget):
     def remove(self):
         if not self.info:
             return
-        n = remove_augmented(self.info)
+        try:
+            n = remove_augmented(self.info)
+        except OSError as exc:  # a file is locked (training run, Explorer preview) or protected
+            self._refresh_summary()
+            QMessageBox.warning(self, "Could not remove augmented copies", str(exc))
+            return
         self._refresh_summary()
         self.dataset_ready.emit(str(self.info.yaml_path))
         QMessageBox.information(self, "Removed", f"Removed {n} augmented images.")

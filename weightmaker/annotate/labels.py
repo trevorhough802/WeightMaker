@@ -14,6 +14,7 @@ its bounding box, a box saved for segmentation becomes a 4-point polygon.
 from __future__ import annotations
 
 import copy
+import math
 import os
 import time
 from dataclasses import dataclass, field
@@ -82,10 +83,16 @@ def parse_yolo_line(line: str, task: str, w: int, h: int, num_kpts: int = 0) -> 
     if len(vals) < 5:
         return None
     try:
-        cls = int(float(vals[0]))
+        cls_f = float(vals[0])
         nums = [float(v) for v in vals[1:]]
     except ValueError:
         return None
+    # Hand-edited or exported-from-elsewhere files can hold "nan", "inf" or a
+    # negative class. Such a line would draw nowhere (or under the wrong class
+    # name, since class_names[-1] is the last class) and be saved back as is.
+    if not (math.isfinite(cls_f) and cls_f >= 0 and all(math.isfinite(v) for v in nums)):
+        return None
+    cls = int(cls_f)
 
     if task == "pose" and len(nums) >= 4:
         xc, yc, bw, bh = nums[:4]
@@ -94,7 +101,9 @@ def parse_yolo_line(line: str, task: str, w: int, h: int, num_kpts: int = 0) -> 
         kpts = []
         for i in range(0, len(rest) - dim + 1, dim):
             x, y = rest[i] * w, rest[i + 1] * h
-            v = int(rest[i + 2]) if dim == 3 else (2 if (x or y) else 0)
+            # Some tools store a confidence (0..1) or other values as the third
+            # number; YOLO only knows 0 (unlabeled), 1 (occluded), 2 (visible).
+            v = min(2, max(0, int(rest[i + 2]))) if dim == 3 else (2 if (x or y) else 0)
             kpts.append((x, y, v))
         box = [(xc - bw / 2) * w, (yc - bh / 2) * h, (xc + bw / 2) * w, (yc + bh / 2) * h]
         return Annotation(cls, "pose", box=box, kpts=kpts)

@@ -289,3 +289,13 @@ def test_save_labels_retries_briefly_when_file_is_locked(tmp_path, monkeypatch):
     save_labels(path, [Annotation(0, "box", box=[10, 10, 50, 50])], "detect", 100, 100)
     assert len(calls) == 3 and path.read_text(encoding="utf-8").startswith("0 ")
     assert [p.name for p in tmp_path.iterdir()] == ["f.txt"]
+
+
+@pytest.mark.parametrize("line", ["0 nan 0.5 0.2 0.2", "0 0.5 inf 0.2 0.2", "-1 0.5 0.5 0.2 0.2", "nan 0.5 0.5 0.2 0.2"])
+def test_parse_rejects_non_finite_and_negative_class(line):
+    assert parse_yolo_line(line, "detect", 200, 100) is None
+
+
+def test_parse_pose_clamps_visibility():
+    a = parse_yolo_line("0 0.5 0.5 0.2 0.2 0.5 0.5 7 0.4 0.4 -3", "pose", 100, 100, num_kpts=2)
+    assert [k[2] for k in a.kpts] == [2, 0]

@@ -101,7 +101,7 @@ def _link_or_copy(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
-def _remove_tree(path: Path) -> None:
+def remove_tree(path: Path) -> None:
     """shutil.rmtree that also removes read-only files (common on Windows after copying from
     a USB drive or a synced folder) and explains locked files instead of a bare WinError."""
     stuck: list[str] = []
@@ -122,9 +122,9 @@ def _remove_tree(path: Path) -> None:
     except OSError as exc:
         where = stuck[0] if stuck else (exc.filename or path)
         raise OSError(
-            f"Could not replace the old dataset folder {path}: {where} is in use or protected. "
+            f"Could not remove the folder {path}: {where} is in use or protected. "
             "Stop any training run that uses this dataset and close File Explorer or image viewers "
-            "showing it, then build again.") from exc
+            "showing it, then try again.") from exc
 
 
 def _yaml_str(s: str) -> str:
@@ -223,7 +223,7 @@ def build_dataset(project: Project, settings: BuildSettings) -> BuildReport:
 
     out = project.dataset_dir
     if out.exists():
-        _remove_tree(out)
+        remove_tree(out)
     for split in ("train", "val"):
         (out / "images" / split).mkdir(parents=True)
         (out / "labels" / split).mkdir(parents=True)

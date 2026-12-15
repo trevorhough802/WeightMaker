@@ -247,3 +247,82 @@ def test_empty_playlist_gives_clear_error(tmp_path, monkeypatch):
 
     with pytest.raises(RuntimeError, match="no downloadable videos"):
         download_video("https://example.invalid/list", tmp_path)
+
+
+@pytest.mark.parametrize("raw, needle, update", [
+    ("ERROR: [youtube] abc: Private video. Sign in if you've been granted access", "private", False),
+    ("ERROR: [youtube] abc: Video unavailable. This video has been removed by the uploader", "unavailable", False),
+    ("ERROR: [youtube] abc: Sign in to confirm your age. This video may be inappropriate", "age-restricted", False),
+    ("ERROR: [youtube] abc: Sign in to confirm you’re not a bot", "bot check", True),
+    ("ERROR: Unsupported URL: https://example.com/", "video link", False),
+    ("ERROR: [youtube] abc: Unable to download API page: <urlopen error [Errno 11001] getaddrinfo failed>",
+     "internet", False),
+    ("ERROR: unable to download video data: HTTP Error 403: Forbidden", "changed something", True),
+    ("ERROR: [Errno 28] No space left on device", "disk is full", False),
+    ("\x1b[0;31mERROR:\x1b[0m something brand new", "something brand new", True),
+])
+def test_download_errors_are_explained(raw, needle, update):
+    from weightmaker.video.download import explain_download_error
+
+    message, may_help = explain_download_error(raw)
+    assert needle in message
+    assert may_help is update
+    assert "\x1b" not in message and not message.startswith("ERROR")
+
+
+def _fake_ytdl(monkeypatch, extract):
+    import types
+
+    class DownloadError(Exception):
+        pass
+
+    class FakeYDL:
+        def __init__(self, opts):
+            self.opts = opts
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def extract_info(self, url, download):
+            return extract(self, DownloadError)
+
+        def prepare_filename(self, info):
+            return self.opts["outtmpl"].replace("%(id)s", info["id"]).replace("%(ext)s", info["ext"])
+
+    utils = types.SimpleNamespace(DownloadError=DownloadError)
+    monkeypatch.setitem(sys.modules, "yt_dlp", types.SimpleNamespace(YoutubeDL=FakeYDL, utils=utils))
+
+
+def test_download_error_becomes_download_failed(tmp_path, monkeypatch):
+    def extract(ydl, DownloadError):
+        raise DownloadError("ERROR: [youtube] abc: Private video. Sign in if you've been granted access")
+
+    _fake_ytdl(monkeypatch, extract)
+    from weightmaker.video.download import DownloadFailed, download_video
+
+    with pytest.raises(DownloadFailed, match="private") as info:
+        download_video("https://example.invalid/v", tmp_path)
+    assert info.value.update_may_help is False
+
+
+def test_download_finds_file_when_reported_path_is_wrong(tmp_path, monkeypatch):
+    def extract(ydl, DownloadError):
+        (tmp_path / "abc.webm").write_bytes(b"x" * 10)
+        (tmp_path / "abc.webm.part").write_bytes(b"x" * 100)
+        return {"id": "abc", "ext": "mp4", "title": "t", "requested_downloads": [{"filepath": str(tmp_path / "abc.mp4")}]}
+
+    _fake_ytdl(monkeypatch, extract)
+    from weightmaker.video.download import download_video
+
+    assert download_video("https://example.invalid/v", tmp_path).path == tmp_path / "abc.webm"
+
+
+def test_download_missing_file_is_reported(tmp_path, monkeypatch):
+    _fake_ytdl(monkeypatch, lambda ydl, E: {"id": "abc", "ext": "mp4", "title": "t"})
+    from weightmaker.video.download import DownloadFailed, download_video
+
+    with pytest.raises(DownloadFailed, match="not found"):
+        download_video("https://example.invalid/v", tmp_path)
