@@ -272,8 +272,12 @@ class VideoTab(QWidget):
                     return
 
         classes = [c.strip() for c in self.classes.text().split(",") if c.strip()] or ["object"]
-        project = Project.create(self.base_dir.text(), self.name.text(), task=TASKS[self.task.currentIndex()],
-                                 classes=classes)
+        try:
+            project = Project.create(self.base_dir.text(), self.name.text(), task=TASKS[self.task.currentIndex()],
+                                     classes=classes)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Project folder", f"Could not create or open the project folder:\n\n{exc}")
+            return
         if use_url:
             project.source_url = self.url.text().strip()
             project.save()
