@@ -146,16 +146,41 @@ class Project:
 
     @classmethod
     def load(cls, root: Path | str) -> "Project":
+        """Load ``<root>/project.json``.
+
+        Raises ValueError with a readable message (instead of a bare
+        JSONDecodeError/TypeError) when the file is damaged or was edited by
+        hand into something that isn't a project, and OSError when it can't be read.
+        """
         root = Path(root)
-        data = json.loads((root / "project.json").read_text(encoding="utf-8"))
-        kp = data.get("keypoints") or {}
+        path = root / "project.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8-sig"))
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{path} is not a text file, so it can't be opened as a project.") from exc
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{path} is damaged (line {exc.lineno}: {exc.msg}). Restore it from a backup, "
+                             "or delete it and create a project with the same name and folder to recreate it; "
+                             "frames and labels are kept.") from exc
+        if not isinstance(data, dict):
+            raise ValueError(f"{path} does not contain WeightMaker project settings.")
+        kp = data.get("keypoints") if isinstance(data.get("keypoints"), dict) else {}
+        try:
+            classes = _str_list(data.get("classes")) or ["object"]
+            keypoints = KeypointSchema(
+                names=_str_list(kp.get("names")),
+                flip_idx=[int(i) for i in kp.get("flip_idx") or []],
+                skeleton=[[int(a), int(b)] for a, b in kp.get("skeleton") or []],
+            )
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"{path} has invalid class or keypoint settings ({exc}).") from exc
+        source_url = data.get("source_url")
         proj = cls(
             root=root,
-            task=data.get("task", "detect") if data.get("task") in TASKS else "detect",
-            classes=list(data.get("classes") or ["object"]),
-            keypoints=KeypointSchema(names=list(kp.get("names", [])), flip_idx=list(kp.get("flip_idx", [])),
-                                     skeleton=[list(p) for p in kp.get("skeleton", [])]),
-            source_url=data.get("source_url", ""),
+            task=data.get("task") if data.get("task") in TASKS else "detect",
+            classes=classes,
+            keypoints=keypoints,
+            source_url=source_url if isinstance(source_url, str) else "",
         )
         proj.ensure_dirs()
         return proj
@@ -173,20 +198,35 @@ class Project:
             "keypoints": asdict(self.keypoints),
             "source_url": self.source_url,
         }
-        tmp = self.config_path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-        tmp.replace(self.config_path)
+        from weightmaker.annotate.labels import write_text_atomic  # retries Windows rename races
+
+        write_text_atomic(self.config_path, json.dumps(data, indent=2, ensure_ascii=False))
+
+
+def _str_list(value) -> list[str]:
+    """A list of non-empty strings from JSON (a stray string or number is rejected, not split into characters)."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise TypeError(f"expected a list, got {type(value).__name__}")
+    return [str(v) for v in value if str(v).strip()]
 
 
 def remove_class_from_labels(labels_dir: Path, cls: int) -> int:
     """Delete every label of class ``cls`` and shift higher class ids down by one.
 
+    Only files that actually change are rewritten, each one atomically, so a
+    crash or a locked file part-way through never leaves a half-written label.
     Returns the number of labels removed.
     """
+    from weightmaker.annotate.labels import write_text_atomic
+
     removed = 0
     for f in labels_dir.glob("*.txt"):
+        original = f.read_text(encoding="utf-8", errors="replace")
         out = []
-        for line in f.read_text(encoding="utf-8").splitlines():
+        changed = False
+        for line in original.splitlines():
             parts = line.split()
             if not parts:
                 continue
@@ -197,9 +237,12 @@ def remove_class_from_labels(labels_dir: Path, cls: int) -> int:
                 continue
             if c == cls:
                 removed += 1
+                changed = True
                 continue
             if c > cls:
                 parts[0] = str(c - 1)
+                changed = True
             out.append(" ".join(parts))
-        f.write_text("\n".join(out) + ("\n" if out else ""), encoding="utf-8")
+        if changed:
+            write_text_atomic(f, "\n".join(out) + ("\n" if out else ""))
     return removed

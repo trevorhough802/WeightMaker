@@ -21,6 +21,10 @@ Built and tuned for an NVIDIA RTX 50-series GPU (CUDA 12.8+ PyTorch builds), but
 
 The app asks in a pop-up before every further download: yt-dlp, Deno and imageio-ffmpeg (needed for YouTube), PyTorch with CUDA, Ultralytics, the CLIP text encoder and model weights. Model weights are kept in `%LOCALAPPDATA%\WeightMaker\models`.
 
+## If something goes wrong
+
+Unexpected errors show a short message and are saved, with full details, to `%LOCALAPPDATA%\WeightMaker\logs\errors.log` (a hard crash leaves `crash.log` there). **Help → Show error logs** opens that folder; attach those files when reporting a problem.
+
 ## Updates
 
 WeightMaker checks GitHub for a newer release a few seconds after it starts and every 6 hours while it's open. When there is one it asks first; nothing is downloaded until you click **Download and install**. After the download you choose **Restart now** or **When I close WeightMaker**, and the app swaps its files, installs any new Python packages, and (if you chose restart) reopens.

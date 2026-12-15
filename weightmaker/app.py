@@ -19,6 +19,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout, QWidget,
 )
 
+from weightmaker import errorlog
 from weightmaker.version import __version__
 from weightmaker.annotate.project import Project
 from weightmaker.gui import theme
@@ -513,6 +514,10 @@ class MainWindow(QMainWindow):
         act.setShortcut("F1")
         act.triggered.connect(self.show_shortcuts)
         h.addAction(act)
+        act = QAction("Show error logs", self)
+        act.setToolTip("Folder with errors.log and crash.log, useful when reporting a problem")
+        act.triggered.connect(self._show_error_logs)
+        h.addAction(act)
         self.updates = UpdateManager(self)
         h.addSeparator()
         act = QAction("Check for updates…", self)
@@ -631,8 +636,18 @@ class MainWindow(QMainWindow):
         if not (Path(d) / "project.json").exists():
             QMessageBox.warning(self, "Open project", "That folder has no project.json. Pick a project folder.")
             return
-        self.set_project(Project.load(d))
+        try:
+            project = Project.load(d)
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "Open project", str(exc))
+            return
+        self.set_project(project)
         self.show_tab(self.annotate_tab)
+
+    def _show_error_logs(self) -> None:
+        d = errorlog.log_dir()
+        d.mkdir(parents=True, exist_ok=True)
+        open_folder(d)
 
     def _show_folder(self) -> None:
         if self.project:
@@ -705,6 +720,7 @@ def main() -> int:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("WeightMaker.App")
         except Exception:
             pass
+    errorlog.install()
     os.environ.setdefault("QT_ENABLE_HIGHDPI_SCALING", "1")
     app = QApplication(sys.argv)
     app.setApplicationName("WeightMaker")
