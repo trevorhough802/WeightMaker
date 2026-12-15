@@ -248,3 +248,28 @@ def test_ensure_model_download_failure_is_reported_and_cleaned_up(tmp_path, monk
     assert assist.ensure_model("yolo26l.pt") is None
     assert not (tmp_path / "yolo26l.pt").exists()
     assert warnings and "Connection reset" in warnings[0]
+
+
+def test_unreadable_frame_does_not_receive_previous_shapes(app, tmp_path):
+    from weightmaker.annotate.labels import Annotation
+    from weightmaker.gui.annotate_tab import AnnotateTab
+
+    p = _project(tmp_path, "detect")
+    bad = p.images()[1]
+    bad.write_bytes(b"not a jpeg")  # damaged / half-written frame
+    tab = AnnotateTab()
+    tab.open_project(p)
+    tab.frame_list.setCurrentRow(0)
+    tab.canvas.add_annotations([Annotation(0, "box", box=[10, 10, 100, 100])])
+    tab.save_current()
+    tab.frame_list.setCurrentRow(1)
+    assert tab.index == 1 and tab.canvas.pixmap is None and tab.canvas.anns == []
+    # Edits and "No objects" must not create a label file for the unreadable frame.
+    tab._dirty = True
+    tab.save_current()
+    tab.copy_previous()
+    assert not p.label_path(bad).exists()
+    tab.mark_empty()
+    assert not p.label_path(bad).exists()
+    assert tab.index == 2
+    assert p.label_path(p.images()[0]).read_text().startswith("0 ")

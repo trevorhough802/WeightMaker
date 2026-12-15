@@ -413,7 +413,14 @@ class AnnotateTab(QWidget):
         img_path = self.images[i]
         image = QImage(str(img_path))
         if image.isNull():
-            self.status.setText(f"Could not read {img_path.name}")
+            # Clear the canvas: leaving the previous frame's shapes on screen
+            # would let an edit (or "No objects") save them into this frame's
+            # label file, which belongs to a different picture.
+            self.canvas.set_image(None, [])
+            self._dirty = False
+            self._refresh_ann_list()
+            self.status.setText(f"Could not read {img_path.name}. The file may be damaged or still being "
+                                "written. Skip it, or delete it from the project folder.")
             return
         anns = load_labels(self.project.label_path(img_path), self.project.task, image.width(), image.height(),
                            self._num_kpts())
@@ -441,6 +448,9 @@ class AnnotateTab(QWidget):
     def save_current(self) -> None:
         if not (self._dirty and self.project and 0 <= self.index < len(self.images)):
             return
+        if not self._has_image():  # the frame could not be read: nothing on screen belongs to it
+            self._dirty = False
+            return
         save_labels(self.project.label_path(self.images[self.index]), self.canvas.anns, self.project.task,
                     self.canvas.img_w, self.canvas.img_h, self._num_kpts())
         self._dirty = False
@@ -450,6 +460,9 @@ class AnnotateTab(QWidget):
         """Record that this frame has no objects (a useful background example)."""
         if not self.project or self.index < 0:
             return
+        if not self._has_image():
+            self.next_image()
+            return
         if self.canvas.anns:
             self.canvas.replace_annotations([])
         self._dirty = True
@@ -457,10 +470,13 @@ class AnnotateTab(QWidget):
         self.next_image()
 
     def copy_previous(self) -> None:
-        if not self.project or self.index <= 0:
+        if not self.project or self.index <= 0 or not self._has_image():
             return
         prev = self.images[self.index - 1]
         img = QImageReader(str(prev)).size()
+        if not img.isValid():
+            self.status.setText(f"Could not read {prev.name}, so its labels can't be copied")
+            return
         anns = load_labels(self.project.label_path(prev), self.project.task, img.width(), img.height(),
                            self._num_kpts())
         if not anns:
@@ -659,17 +675,25 @@ class AnnotateTab(QWidget):
         self._sam_ready = path is not None
         return self._sam_ready
 
+    def _has_image(self) -> bool:
+        """True when the canvas shows the current frame (False after a read error)."""
+        return self.canvas.pixmap is not None and self.canvas.img_w > 0
+
     def _current_bgr(self):
         from weightmaker.video.extract import imread_unicode
 
         return imread_unicode(self.images[self.index])
 
     def _run_sam(self, points: list, labels: list, box) -> None:
-        if not self._sam_ready or self.index < 0:
+        if not self._sam_ready or self.index < 0 or not self._has_image():
+            return
+        bgr = self._current_bgr()
+        if bgr is None:
+            self.status.setText(f"Could not read {self.images[self.index].name}")
             return
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            poly = self._labeler.segment_prompt(self._current_bgr(), points, labels, box)
+            poly = self._labeler.segment_prompt(bgr, points, labels, box)
         except Exception as exc:
             QMessageBox.warning(self, "Smart segment", f"Segmentation failed:\n{exc}")
             poly = []
@@ -702,9 +726,13 @@ class AnnotateTab(QWidget):
         self.save_current()
 
         if dlg.scope_current.isChecked():
+            bgr = self._current_bgr() if self._has_image() else None
+            if bgr is None:
+                self.status.setText(f"Could not read {self.images[self.index].name}")
+                return
             QApplication.setOverrideCursor(Qt.WaitCursor)
             try:
-                preds = self._labeler.predict(path, self._current_bgr(), conf, prompts)
+                preds = self._labeler.predict(path, bgr, conf, prompts)
             except Exception as exc:
                 QApplication.restoreOverrideCursor()
                 QMessageBox.warning(self, "Auto-label", f"The model failed:\n{exc}")
