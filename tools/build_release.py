@@ -41,7 +41,7 @@ def main(tag: str, out_dir: str) -> Path:
             else:
                 z.write(path, f"WeightMaker/{name}")
     digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
-    (out / (zip_path.name + ".sha256")).write_text(f"{digest}  {zip_path.name}\n")
+    (out / (zip_path.name + ".sha256")).write_text(f"{digest}  {zip_path.name}\n", encoding="utf-8")
     print(f"Built {zip_path} ({zip_path.stat().st_size / 1e3:.0f} kB), sha256 {digest}")
     return zip_path
 

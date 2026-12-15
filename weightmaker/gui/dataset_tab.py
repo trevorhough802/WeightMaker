@@ -118,8 +118,8 @@ class DatasetTab(QWidget):
         if not self.project:
             return
         imgs = self.project.images()
-        sizes = [self.project.label_path(i).stat().st_size if self.project.label_path(i).exists() else -1
-                 for i in imgs]
+        label_sizes = self.project.label_sizes()  # one directory scan, not two stats per frame
+        sizes = [label_sizes.get(i.stem, -1) for i in imgs]
         labeled = sum(sz >= 0 for sz in sizes)
         self.stats["frames"].setText(str(len(imgs)))
         self.stats["labeled"].setText(str(labeled))

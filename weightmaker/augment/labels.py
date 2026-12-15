@@ -59,7 +59,7 @@ def _list_images(entry, base: Path) -> list[Path]:
             out += sorted(f for f in p.rglob("*") if f.suffix.lower() in IMG_EXTS)
         elif p.suffix == ".txt" and p.exists():
             out += [Path(line.strip()) if Path(line.strip()).is_absolute() else base / line.strip()
-                    for line in p.read_text().splitlines() if line.strip()]
+                    for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
     return out
 
 
@@ -75,7 +75,7 @@ def find_data_yaml(path: str | Path) -> Path:
 
 def load_dataset(path: str | Path) -> DatasetInfo:
     yaml_path = find_data_yaml(path)
-    cfg = yaml.safe_load(yaml_path.read_text()) or {}
+    cfg = yaml.safe_load(yaml_path.read_text(encoding="utf-8")) or {}
     base = Path(cfg.get("path") or yaml_path.parent)
     if not base.is_absolute():
         base = (yaml_path.parent / base).resolve()
@@ -90,7 +90,7 @@ def load_dataset(path: str | Path) -> DatasetInfo:
         for pj in (yaml_path.parent / "project.json", yaml_path.parent.parent / "project.json"):
             if pj.exists():
                 import json
-                task = json.loads(pj.read_text()).get("task")
+                task = json.loads(pj.read_text(encoding="utf-8")).get("task")
                 break
     info = DatasetInfo(
         root=base, yaml_path=yaml_path, names=list(names),
@@ -111,7 +111,7 @@ def sniff_task(images: list[Path]) -> str:
     for img in images:
         lp = label_path_for(img)
         if lp.exists():
-            for line in lp.read_text().splitlines():
+            for line in lp.read_text(encoding="utf-8").splitlines():
                 n = len(line.split())
                 if n > 5 and (n - 1) % 2 == 0 and n >= 7:
                     return "segment"
@@ -126,13 +126,23 @@ def read_labels(path: Path, w: int, h: int, task: str,
         return []
     out: list[Instance] = []
     scale = np.array([w, h], dtype=np.float64)
-    for line in path.read_text().splitlines():
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
         vals = line.split()
         if not vals:
             continue
-        cls = int(float(vals[0]))
-        nums = np.array([float(v) for v in vals[1:]], dtype=np.float64)
+        # Datasets made outside WeightMaker can contain broken lines (text that
+        # isn't a number, too few values). Skip those lines rather than fail
+        # the whole augmentation run; Ultralytics would reject them anyway.
+        try:
+            cls = int(float(vals[0]))
+            nums = np.array([float(v) for v in vals[1:]], dtype=np.float64)
+        except ValueError:
+            continue
+        if len(nums) < 4 or not np.isfinite(nums).all():
+            continue
         if task == "segment" and len(nums) > 4:
+            if len(nums) % 2:
+                continue
             poly = nums.reshape(-1, 2) * scale
             box = np.array([*poly.min(0), *poly.max(0)])
             out.append(Instance(cls, box, polygon=poly))
@@ -142,6 +152,8 @@ def read_labels(path: Path, w: int, h: int, task: str,
         kps = None
         if task == "pose" and kpt_shape:
             k, d = kpt_shape
+            if len(nums) < 4 + k * d:
+                continue
             raw = nums[4:4 + k * d].reshape(k, d)
             kps = np.zeros((k, 3))
             kps[:, :2] = raw[:, :2] * scale
@@ -175,4 +187,4 @@ def write_labels(path: Path, instances: list[Instance], w: int, h: int, task: st
                     parts.append(_fmt(v))
         lines.append(" ".join(parts))
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines) + ("\n" if lines else ""))
+    path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
